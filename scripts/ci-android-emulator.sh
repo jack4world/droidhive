@@ -9,9 +9,18 @@ T_HOME=/data/data/com.termux/files/home
 T_PREFIX=/data/data/com.termux/files/usr
 
 latest_apk() {   # $1 = repository, $2 = suffix the asset name must end with
-  curl -fsSL "https://api.github.com/repos/$1/releases/latest" | python3 -c "
+  # Unsigned calls to the GitHub API share a small hourly allowance per address and get
+  # a 403 when a busy runner has used it up, so sign the call when a token is at hand.
+  auth="X-Anonymous: 1"
+  [ -n "${GITHUB_TOKEN:-}" ] && auth="Authorization: Bearer $GITHUB_TOKEN"
+  for try in 1 2 3 4; do
+    url=$(curl -fsSL -H "$auth" "https://api.github.com/repos/$1/releases/latest" | python3 -c "
 import json, sys
-print(next((a['browser_download_url'] for a in json.load(sys.stdin)['assets'] if a['name'].endswith('$2')), ''))"
+print(next((a['browser_download_url'] for a in json.load(sys.stdin)['assets'] if a['name'].endswith('$2')), ''))" 2>/dev/null) || url=""
+    [ -n "$url" ] && { echo "$url"; return 0; }
+    sleep 20
+  done
+  return 1
 }
 
 # The GitHub release of Termux is a debug build, which is what lets `run-as` enter it.

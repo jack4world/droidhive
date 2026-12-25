@@ -69,6 +69,8 @@ jobs:
           sudo udevadm trigger --name-match=kvm
       - name: Boot Android, install Termux, run DroidHive in it
         uses: reactivecircus/android-emulator-runner@v2
+        env:
+          GITHUB_TOKEN: ${{ github.token }}      # only to look up the latest Termux release
         with:
           api-level: ${{ matrix.api }}
           arch: x86_64
