@@ -23,6 +23,7 @@ behave badly in these ways.
 import json
 import os
 import random
+import shutil
 import signal
 import socket
 import stat
@@ -31,15 +32,16 @@ import time
 
 from .simcluster import SimCluster
 
-GETPROP = """#!/bin/sh
-case "$1" in
+# Termux has no /bin/sh, so the stand-ins name whatever `sh` this system really has.
+SH = "#!" + (shutil.which("sh") or "/bin/sh") + "\n"
+GETPROP = SH + """case "$1" in
   ro.product.model) echo "$DH_FAKE_MODEL" ;;
   ro.product.manufacturer) echo "$DH_FAKE_BRAND" ;;
   ro.build.version.release) echo "$DH_FAKE_ANDROID" ;;
 esac
 """
-BATTERY = '#!/bin/sh\ncat "$DH_FAKE_DIR/battery.json"\n'
-WAKELOCK = '#!/bin/sh\ntouch "$DH_FAKE_DIR/wakelock"\n'
+BATTERY = SH + 'cat "$DH_FAKE_DIR/battery.json"\n'
+WAKELOCK = SH + 'touch "$DH_FAKE_DIR/wakelock"\n'
 
 PHONES = [  # six second-hand phones, each with its own way of being difficult
     dict(brand="Xiaomi", model="Redmi Note 8", android="11", heat=2.2, note="runs hot"),

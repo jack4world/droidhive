@@ -2,8 +2,6 @@
 #   tests           unit + end-to-end tests and the Android fault model, on plain Linux
 #   termux          the same tests inside the official Termux userland image (bionic libc, Termux Python)
 #   android         a real Android system in an emulator, with the real Termux app installed
-# NOTE: the `termux` and `android` jobs were written without being run. Expect to fix
-# a detail or two on the first push; the `tests` job mirrors what was run locally.
 name: ci
 on: [push, pull_request, workflow_dispatch]
 permissions:
@@ -13,8 +11,9 @@ jobs:
   tests:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        python: ["3.9", "3.13"]
+        python: ["3.11", "3.14"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -34,7 +33,7 @@ jobs:
             set -e
             apt update && apt install -yq python
             cp -r /work "$HOME/droidhive" && cd "$HOME/droidhive"
-            python -c "from droidhive.device import probe_static, HealthProbe; print(probe_static()); print(HealthProbe().read())"
+            python -m droidhive doctor
             python -m unittest tests.test_hive tests.test_agent tests.test_evolve tests.test_android
             python -m droidhive sim --workers 3 --size 300000 --chunks 12 --subtasks 6
           '

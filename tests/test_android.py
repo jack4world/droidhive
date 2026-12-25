@@ -67,13 +67,14 @@ class TestDevice(unittest.TestCase):
                 h = probe.read()
                 seen.append(h["throttled"])
         self.assertEqual(seen, [None, "battery", "battery", None, "battery", None])
-        self.assertEqual((h["battery"], h["plugged"], h["temp"]), (10, True, 30.0))
+        self.assertEqual((h["battery"], h["plugged"], h["temp"], h["battery_source"]),
+                         (10, True, 30.0, "termux-api"))
 
     def test_no_termux_tools_means_no_readings_and_no_throttling(self):
         old = os.environ["PATH"]
         os.environ["PATH"] = tempfile.mkdtemp()         # a laptop: nothing to ask
         try:
-            pct, plugged, temp = device._battery()
+            pct, plugged, temp, source = device._battery()
         finally:
             os.environ["PATH"] = old
         if pct is None:                                  # (a laptop with a battery reports via sysfs)

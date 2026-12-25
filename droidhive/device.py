@@ -56,13 +56,14 @@ def probe_static():
 
 
 def _battery():
-    """(percent, plugged, temp_c); needs the Termux:API app, else falls back to sysfs."""
+    """(percent, plugged, temp_c, source). Asks Termux:API first, then sysfs;
+    source says which one answered ('termux-api', 'sysfs' or None)."""
     if shutil.which("termux-battery-status"):
         try:
             d = json.loads(_run(["termux-battery-status"], timeout=8) or "{}")
             if "percentage" in d:
                 plugged = str(d.get("plugged", "")).upper() not in ("", "UNPLUGGED")
-                return d["percentage"], plugged, d.get("temperature")
+                return d["percentage"], plugged, d.get("temperature"), "termux-api"
         except Exception:
             pass
     base = "/sys/class/power_supply/battery/"
@@ -73,9 +74,9 @@ def _battery():
             temp = int(open(base + "temp").read()) / 10.0
         except Exception:
             temp = None
-        return pct, status in ("charging", "full"), temp
+        return pct, status in ("charging", "full"), temp, "sysfs"
     except Exception:
-        return None, None, None
+        return None, None, None, None
 
 
 def _cpu_temp():
@@ -99,8 +100,9 @@ class HealthProbe:
     def read(self):
         if time.time() - self._at < self.cache and self._last:
             return self._last
-        pct, plugged, btemp = _battery()
-        h = {"battery": pct, "plugged": plugged, "temp": btemp, "cpu_temp": _cpu_temp(),
+        pct, plugged, btemp, source = _battery()
+        h = {"battery": pct, "plugged": plugged, "temp": btemp, "battery_source": source,
+             "cpu_temp": _cpu_temp(),
              "mem_free_mb": _meminfo().get("MemAvailable")}
         try:
             h["load"] = round(os.getloadavg()[0], 2)

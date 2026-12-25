@@ -3,8 +3,6 @@
 # Installs the real Termux app, then runs DroidHive inside it: device probing
 # against real Android, the test-suite, and a small cluster (coordinator and
 # three workers) all on the emulated phone.
-# NOTE: written without being run. The parts most likely to need adjusting are
-# marked "(unverified)".
 set -eu
 
 T_HOME=/data/data/com.termux/files/home
@@ -34,20 +32,32 @@ termux() {
 
 termux "yes | pkg upgrade -y || true; pkg install -y python"
 
-# Copy the repository in. (unverified: on some API levels the app cannot read /data/local/tmp)
+# Copy the repository in.
 tar czf /tmp/dh.tgz droidhive tests bench scripts
 adb push /tmp/dh.tgz /data/local/tmp/dh.tgz
 adb shell chmod 644 /data/local/tmp/dh.tgz
 termux "mkdir -p ~/dh && tar xzf /data/local/tmp/dh.tgz -C ~/dh"
 
-echo "== device probe on real Android"
-termux "cd ~/dh && python -c 'from droidhive.device import probe_static, HealthProbe; print(probe_static()); print(HealthProbe().read())'"
+echo "== what DroidHive sees on real Android"
+termux "cd ~/dh && python -m droidhive doctor"
 
-echo "== the emulator's battery set to 9%, unplugged: the reading should follow"
+echo "== the emulator battery set to 9 percent and unplugged: the reading should follow"
 adb shell dumpsys battery unplug
 adb shell dumpsys battery set level 9
-termux "cd ~/dh && python -c 'from droidhive.device import HealthProbe; h = HealthProbe().read(); print(h); assert h[\"battery\"] in (9, None), h'"
+termux "cd ~/dh && python -m droidhive doctor --expect-battery 9"
 adb shell dumpsys battery reset
+
+echo "== the same with the Termux:API app (not fatal if it cannot be set up here)"
+API_URL=$(curl -fsSL https://api.github.com/repos/termux/termux-api/releases/latest | python3 -c "
+import json, sys
+print(next((a['browser_download_url'] for a in json.load(sys.stdin)['assets'] if a['name'].endswith('.apk')), ''))") || API_URL=""
+if [ -n "$API_URL" ] && curl -fsSL -o /tmp/termux-api.apk "$API_URL" && adb install -g /tmp/termux-api.apk; then
+  termux "pkg install -y termux-api" || true
+  termux "timeout 20 termux-battery-status" || echo "termux-battery-status did not answer"
+  termux "cd ~/dh && python -m droidhive doctor" || true
+else
+  echo "Termux:API app could not be installed; skipped"
+fi
 
 echo "== tests"
 termux "cd ~/dh && python -m unittest tests.test_hive tests.test_agent tests.test_evolve tests.test_android"

@@ -93,6 +93,51 @@ def cmd_status(a):
         print(f"  {j['id']} {j['state']:<8} {j['name']:<20} {json.dumps(j['counts'])}")
 
 
+def cmd_doctor(a):
+    """First thing to run on a phone: what can DroidHive see and use here?"""
+    import shutil
+    from .device import HealthProbe, probe_static
+    info = probe_static()
+    probe = HealthProbe(a.max_temp, a.min_battery, cache_seconds=0)
+    h = probe.read()
+    ram = info.get("ram_mb") or 2048
+    slots = max(1, min(info["cores"] // 2, ram // 700, 4))
+    have = lambda c: "found" if shutil.which(c) else "NOT found"
+    print("DroidHive doctor")
+    print(f"  python         {info['python']} ({info['arch']})")
+    print(f"  device         {info['model']}, Android {info['android'] or 'not detected'}")
+    print(f"  cores / RAM    {info['cores']} / {info['ram_mb']} MB, speed score {info['perf']}")
+    print(f"  slots          {slots} (default for this device)")
+    print(f"  battery        {h['battery']}% plugged={h['plugged']} temp={h['temp']} C "
+          f"[source: {h['battery_source'] or 'none'}]")
+    print(f"  cpu temp       {h['cpu_temp']} C")
+    print(f"  free memory    {h['mem_free_mb']} MB")
+    print(f"  would rest now {h['throttled'] or 'no'}")
+    print(f"  getprop        {have('getprop')}")
+    print(f"  termux-api     {have('termux-battery-status')}"
+          + ("" if shutil.which("termux-battery-status") else
+             "  (install the Termux:API app, then: pkg install termux-api)"))
+    print(f"  wake lock      {have('termux-wake-lock')}")
+    problems = []
+    if h["battery"] is None or h["temp"] is None:
+        print("  WARNING        no battery level or temperature reading: this phone cannot protect "
+              "itself from heat or a flat battery until Termux:API works")
+    if a.expect_battery is not None and h["battery"] is not None and h["battery"] != a.expect_battery:
+        problems.append(f"battery reads {h['battery']}%, expected {a.expect_battery}%")
+    if a.coordinator:
+        from .protocol import HiveError, Http
+        c = Http(a.coordinator, _token(a), timeout=10)
+        try:
+            c.post("/stats")
+            print(f"  coordinator    reachable, clock offset {c.clock_offset:+.0f} s")
+        except HiveError as e:
+            print(f"  coordinator    NOT reachable: {e}")
+            problems.append("coordinator not reachable")
+    for p in problems:
+        print("  PROBLEM       ", p)
+    sys.exit(1 if problems else 0)
+
+
 def cmd_prune(a):
     from .hive import Hive
     h = Hive(a.db)
@@ -244,6 +289,14 @@ def main(argv=None):
     s = sub.add_parser("status", help="phones and recent jobs")
     common(s)
     s.set_defaults(fn=cmd_status)
+
+    s = sub.add_parser("doctor", help="run on a phone: what DroidHive can see and use there")
+    s.add_argument("--coordinator", help="also check that the coordinator can be reached")
+    s.add_argument("--max-temp", type=float, default=43.0)
+    s.add_argument("--min-battery", type=int, default=15)
+    s.add_argument("--expect-battery", type=int, help=argparse.SUPPRESS)
+    s.add_argument("--token")
+    s.set_defaults(fn=cmd_doctor)
 
     s = sub.add_parser("prune", help="delete finished jobs older than N days from the database")
     s.add_argument("--db", default="hive.db")
