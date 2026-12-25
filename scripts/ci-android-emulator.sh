@@ -33,7 +33,12 @@ termux() {
     $T_PREFIX/bin/bash -lc '$1'"
 }
 
-termux "yes | pkg upgrade -y || true; pkg install -y python"
+# `pkg` picks a mirror at random and some are caught mid-sync; pin the main one and retry.
+termux "echo deb https://packages-cf.termux.dev/apt/termux-main stable main > $T_PREFIX/etc/apt/sources.list"
+install() {
+  termux "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get -y -o Dpkg::Options::=--force-confold upgrade && apt-get install -y $1"
+}
+install python || { sleep 30; install python; } || { sleep 90; install python; }
 
 tar czf /tmp/dh.tgz droidhive tests bench scripts
 adb push /tmp/dh.tgz /data/local/tmp/dh.tgz
@@ -60,7 +65,7 @@ if [ -z "$API_URL" ] || ! curl -fsSL -o /tmp/termux-api.apk "$API_URL" || ! adb 
   echo "Termux:API app could not be installed; skipping the app-context part"
   exit 0
 fi
-termux "pkg install -y termux-api"
+install termux-api || { sleep 30; install termux-api; }
 adb shell dumpsys battery unplug
 adb shell dumpsys battery set level 9
 adb shell am start -n com.termux/.app.TermuxActivity
