@@ -15,3 +15,6 @@ extract_out/
 work.db*
 labels.csv
 labels.guide.txt
+build/
+*.egg-info/
+dist/
