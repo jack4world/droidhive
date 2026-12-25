@@ -58,6 +58,12 @@ termux "cd ~/dh && python -m droidhive sim --workers 3 --size 300000 --chunks 12
 echo "== the extraction pipeline on the phone itself"
 termux "cd ~/dh && python -m droidhive extract demo --items 600 --out ~/extract_demo"
 
+echo "== pictures and video on the phone itself: ffmpeg from Termux, the tests, then the end-to-end check"
+install ffmpeg || { sleep 30; install ffmpeg; } || { sleep 90; install ffmpeg; }
+termux "cd ~/dh && python -m droidhive doctor | grep ffmpeg"
+termux "cd ~/dh && DROIDHIVE_REQUIRE_MEDIA=1 python -m unittest tests.test_media"
+termux "cd ~/dh && python -m droidhive extract demo --media --chaos 0.3 --out ~/extract_media_demo"
+
 # ---- Battery and temperature need the Termux:API app, and Termux:API only answers in the
 # ---- app's own context, so this part is typed into the real terminal.
 echo "== in the app's own context: battery through Termux:API, then the cluster again"

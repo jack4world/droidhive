@@ -10,12 +10,13 @@ import json
 import os
 import queue
 import random
+import shutil
 import threading
 import time
 import traceback
 import uuid
 
-from . import __version__
+from . import __version__, media
 from .agent.llm import OpenAICompat, Proxy, Sim
 from .agent.loop import Cancelled
 from .device import HealthProbe, probe_static
@@ -30,6 +31,7 @@ class Ctx:
         self.inputs = t.get("inputs") or {}
         self.checkpoint_state = t.get("checkpoint")
         self.caps = worker.caps
+        self.http, self.scratch = worker.http, worker.scratch
         self.worker_name = worker.name
 
     def cancelled(self):
@@ -59,9 +61,14 @@ class Worker:
                  net_timeout=30.0, health_cache=20.0):
         self.http = Http(url, token, timeout=net_timeout)
         self.net_timeout = net_timeout
+        if media.available() and "media" not in caps:
+            caps = tuple(caps) + ("media",)       # this phone can shrink pictures and cut video frames
         self.caps, self.tags = tuple(caps), tuple(tags)
         self.state_dir = os.path.expanduser(state_dir)
         os.makedirs(self.state_dir, exist_ok=True)
+        self.scratch = os.path.join(self.state_dir, "scratch")
+        shutil.rmtree(self.scratch, ignore_errors=True)   # whatever a killed run left behind
+        os.makedirs(self.scratch, exist_ok=True)
         self.id = self._load_id()
         self.static = probe_static()
         self.name = name or self.static.get("model") or self.id

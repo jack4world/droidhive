@@ -28,9 +28,12 @@ def cmd_coordinator(a):
     from .coordinator import serve
     from .hive import Hive
     policy = json.load(open(a.policy)) if a.policy else None
-    hive = Hive(a.db, policy=policy, llm=from_env())
+    if a.media_root and not os.path.isdir(a.media_root):
+        sys.exit(f"--media-root {a.media_root}: no such folder")
+    hive = Hive(a.db, policy=policy, llm=from_env(), media_root=a.media_root)
     print(f"DroidHive coordinator on {a.host}:{a.port}  db={a.db}  "
-          f"llm={'on' if hive.llm else 'off (set DROIDHIVE_LLM)'}")
+          f"llm={'on' if hive.llm else 'off (set DROIDHIVE_LLM)'}"
+          + (f"  media={a.media_root}" if a.media_root else ""))
     print(f"status page: http://<this-machine>:{a.port}/")
     serve(hive, a.host, a.port, _token(a))
 
@@ -99,25 +102,62 @@ def cmd_extract(a):
     if a.action == "schema":
         _print(MEDIA_SCHEMA)
         return
+    if a.action == "demo" and a.media:
+        from .extract.visual import media_demo
+        ok, _ = media_demo(a.out if a.out != "extract_out" else "extract_media_demo", chaos=a.chaos)
+        print("RESULT:", "all checks passed" if ok else "CHECK FAILED")
+        sys.exit(0 if ok else 1)
     if a.action == "demo":
         from .extract.demo import demo
         ok, _ = demo(a.items, a.out, android=a.android, chaos=a.chaos)
         print("RESULT:", "all checks passed" if ok else "CHECK FAILED")
         sys.exit(0 if ok else 1)
     if not a.input:
-        sys.exit("extract run needs --input rows.jsonl (or .csv)")
+        sys.exit(f"extract {a.action} needs --input rows.jsonl (or .csv)")
     schema = X.load_schema(a.schema) if a.schema else MEDIA_SCHEMA
+    source = lambda: X.iter_rows(a.input, a.id_field, a.text_field,
+                                 need_text=not (a.image_field or a.video_field))
+    if a.action == "estimate":
+        try:
+            e = X.estimate(source, schema, a.text_field, a.image_field, a.video_field, a.frames,
+                           price_in=a.price_in, price_out=a.price_out)
+        except X.InputError as err:
+            sys.exit(str(err))
+        print(f"{e['rows']:,} rows, {e['distinct']:,} distinct to analyse"
+              + (f", {e['images']:,} pictures, {e['videos']:,} videos x {e['frames_per_video']} frames"
+                 if e["images"] or e["videos"] else ""))
+        print(f"input tokens   {e['tokens_in'][0]:,} to {e['tokens_in'][1]:,}")
+        print(f"output tokens  {e['tokens_out'][0]:,} to {e['tokens_out'][1]:,}")
+        if "cost" in e:
+            print(f"cost           {e['cost'][0]:,} to {e['cost'][1]:,} (at the prices you gave, per million tokens)")
+        print("This is a guess from character counts; models count Chinese very differently, and retries "
+              "are not included.\nFor a measured figure run: extract run --sample 200 (it projects the full cost).")
+        return
+    if a.action == "label-sheet":
+        out = a.out if a.out != "extract_out" else "labels.csv"
+        try:
+            n = X.label_sheet(source, schema, out, a.sample or 200, id_field=a.id_field, text_field=a.text_field,
+                              image_field=a.image_field, video_field=a.video_field)
+        except X.InputError as err:
+            sys.exit(str(err))
+        print(f"{n} rows to label in {out}; what goes in each column: {os.path.splitext(out)[0]}.guide.txt")
+        print(f"when it is filled in: extract run --input {out} --gold {out} --out check"
+              + (f" --schema {a.schema}" if a.schema else ""))
+        return
+    metrics = [m for m in a.metrics.split(",") if m] if a.metrics else None
     try:
-        rows = X.read_rows(a.input, a.id_field, a.text_field)
+        gold = X.load_gold(a.gold, schema, a.id_field) if a.gold else None
+        _, summary = X.run_stream(
+            _client(a), source, schema, a.out, llm=a.llm,
+            chunk=a.chunk, budget_tokens=a.budget, sample=a.sample, gold=gold, metrics=metrics,
+            time_field=a.time_field, id_field=a.id_field, text_field=a.text_field, fresh=a.fresh,
+            image_field=a.image_field, video_field=a.video_field, frames=a.frames,
+            progress=lambda j: print("  ", j["counts"], file=sys.stderr))
     except X.InputError as e:
         sys.exit(str(e))
-    gold = [json.loads(line) for line in open(a.gold, encoding="utf-8") if line.strip()] if a.gold else None
-    metrics = [m for m in a.metrics.split(",") if m] if a.metrics else None
-    results, summary = X.run_extraction(
-        _client(a), rows, schema, a.out, llm=a.llm, chunk=a.chunk, budget_tokens=a.budget, sample=a.sample,
-        gold=gold, metrics=metrics, time_field=a.time_field, id_field=a.id_field, text_field=a.text_field,
-        progress=lambda j: print("  ", j["counts"], file=sys.stderr))
     run = summary["run"]
+    if run["resumed_texts"]:
+        print(f"resumed: {run['resumed_texts']} texts were already analysed by an earlier run in {a.out}/")
     print(f"{summary['rows']} rows: {summary['status']}; {run['tokens']} tokens "
           f"({run['tokens_per_text']} per text, {run['duplicates']} duplicates not re-analysed)")
     if run.get("projected_tokens_full_run"):
@@ -126,8 +166,10 @@ def cmd_extract(a):
         print(" -", line)
     print(f"written to {a.out}/: results.csv, results.jsonl, summary.json, report.html")
     if not run["complete"]:
-        print("NOT COMPLETE:", "the token budget ran out" if run["stopped"] == "budget" else "some batches failed",
-              f"({summary['status'].get('failed', 0)} rows have no result)")
+        print("NOT COMPLETE:", "the token budget ran out" if run["stopped"] == "budget" else
+              "some rows could not be analysed (the 'problems' column says why, where known)",
+              f"({summary['status'].get('failed', 0)} rows have no result). "
+              "Run the same command again to try just those.")
     sys.exit(0 if run["complete"] else 2)
 
 
@@ -156,6 +198,8 @@ def cmd_doctor(a):
           + ("" if shutil.which("termux-battery-status") else
              "  (install the Termux:API app, then: pkg install termux-api)"))
     print(f"  wake lock      {have('termux-wake-lock')}")
+    print(f"  ffmpeg         {have('ffmpeg')}"
+          + ("" if shutil.which("ffmpeg") else "  (only needed for pictures and video: pkg install ffmpeg)"))
     problems = []
     if h["battery"] is None or h["temp"] is None:
         print("  WARNING        no battery level or temperature reading: this phone cannot protect "
@@ -277,6 +321,7 @@ def main(argv=None):
     s.add_argument("--port", type=int, default=8787)
     s.add_argument("--db", default="hive.db")
     s.add_argument("--policy", help="JSON file overriding scheduler defaults")
+    s.add_argument("--media-root", help="folder of pictures/videos that phones may fetch for `extract`")
     s.add_argument("--token")
     s.set_defaults(fn=cmd_coordinator)
 
@@ -329,7 +374,7 @@ def main(argv=None):
     s.set_defaults(fn=cmd_status)
 
     s = sub.add_parser("extract", help="pull structured fields out of many texts, then report on them")
-    s.add_argument("action", choices=["run", "demo", "schema"])
+    s.add_argument("action", choices=["run", "demo", "schema", "estimate", "label-sheet"])
     common(s)
     s.add_argument("--input", help="rows to analyse: JSONL or CSV")
     s.add_argument("--schema", help="schema JSON (default: the built-in media-post schema; see `extract schema`)")
@@ -338,14 +383,23 @@ def main(argv=None):
     s.add_argument("--text-field", default="text")
     s.add_argument("--metrics", help="numeric columns to compare, e.g. likes,comments (default: auto-detect)")
     s.add_argument("--time-field", help="timestamp column, for the hour-of-day view")
-    s.add_argument("--chunk", type=int, default=20, help="texts per task")
+    s.add_argument("--chunk", type=int, help="items per task (default 20; 5 when there are pictures or video)")
     s.add_argument("--budget", type=int, help="stop when the job has used this many tokens")
-    s.add_argument("--sample", type=int, help="analyse a random sample first, and project the full cost")
-    s.add_argument("--gold", help="hand-labelled rows {id, fields} (JSONL) to measure agreement against")
+    s.add_argument("--sample", type=int, help="analyse a random sample first, and project the full cost; "
+                                              "label-sheet: how many rows to put in the sheet (default 200)")
+    s.add_argument("--fresh", action="store_true", help="ignore what an earlier run in --out already analysed")
+    s.add_argument("--gold", help="hand labels to measure agreement against: a filled-in label sheet (CSV) "
+                                  "or JSONL rows {id, fields}")
+    s.add_argument("--price-in", type=float, help="estimate: price per million input tokens")
+    s.add_argument("--price-out", type=float, help="estimate: price per million output tokens")
     s.add_argument("--llm", default="proxy", choices=["proxy", "local", "sim"])
     s.add_argument("--items", type=int, default=3000, help="demo: how many made-up posts")
     s.add_argument("--chaos", type=float, default=0.4, help="demo: how often a phone is killed")
     s.add_argument("--android", action="store_true", help="demo: use the Android fault model")
+    s.add_argument("--image-field", help="column holding a picture: a URL, or a path below the coordinator's --media-root")
+    s.add_argument("--video-field", help="column holding a video, same forms; the phone sends evenly spaced frames")
+    s.add_argument("--frames", type=int, default=4, help="frames taken from each video (1-16)")
+    s.add_argument("--media", action="store_true", help="demo: check the picture and video path instead")
     s.set_defaults(fn=cmd_extract)
 
     s = sub.add_parser("doctor", help="run on a phone: what DroidHive can see and use there")

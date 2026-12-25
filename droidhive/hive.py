@@ -10,7 +10,9 @@ A running task can also *yield*: it hands back a checkpoint plus a list of
 new sub-tasks, goes back to `waiting`, and is resumed (on any phone) once the
 sub-tasks are done. That is how an agent fans work out across the cluster.
 """
+import base64
 import json
+import os
 import sqlite3
 import statistics
 import threading
@@ -60,7 +62,7 @@ DEFAULT_POLICY = {
     "retry_backoff_cap": 60.0,
     "quarantine_streak": 4,      # consecutive failures before a phone is benched
     "quarantine_seconds": 120,
-    "max_losses": 25,            # lost leases tolerated per task (checkpoints survive)
+    "max_losses": 25,            # lost leases in a row, with no new checkpoint in between, before giving up
     "max_spawn": 64,
     "llm_concurrency": 8,        # model calls in flight at once, cluster-wide (back-pressure)
     "max_result_bytes": 8 * 1024 * 1024,
@@ -102,7 +104,8 @@ def fits(req, info, health):
 
 
 class Hive:
-    def __init__(self, db_path=":memory:", policy=None, llm=None):
+    def __init__(self, db_path=":memory:", policy=None, llm=None, media_root=None):
+        self.media_root = media_root
         self.db = sqlite3.connect(db_path, check_same_thread=False, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         if db_path != ":memory:":
@@ -468,8 +471,12 @@ class Hive:
             if not self._one("SELECT 1 FROM leases WHERE task_id=? AND worker_id=?",
                              (task_id, worker_id)):
                 return {"ok": False}
-            self.db.execute("UPDATE tasks SET checkpoint=? WHERE id=? AND state='running'",
-                            (_j(state), task_id))
+            # A task whose checkpoint moves is getting somewhere, however often phones drop it,
+            # so its count of losses starts again. Only losses in a row with no progress add up
+            # to "this task kills phones". Re-sending the same state does not count as progress.
+            blob = _j(state)
+            self.db.execute("UPDATE tasks SET losses=CASE WHEN checkpoint IS ? THEN losses ELSE 0 END, "
+                            "checkpoint=? WHERE id=? AND state='running'", (blob, blob, task_id))
         return {"ok": True}
 
     # ------------------------------------------------------------ complete
@@ -480,6 +487,7 @@ class Hive:
         now = time.time()
         with self._tx():
             t = self._one("SELECT * FROM tasks WHERE id=?", (task_id,))
+            held = self._one("SELECT 1 FROM leases WHERE task_id=? AND worker_id=?", (task_id, worker_id))
             self.db.execute("DELETE FROM leases WHERE task_id=? AND worker_id=?",
                             (task_id, worker_id))
             if not t:
@@ -487,6 +495,11 @@ class Hive:
             if t["state"] not in ("running", "ready"):
                 return {"accepted": False,   # someone else already finished it
                         "tasks": self._next(worker_id, health, want)}
+            if status in ("error", "fatal") and not held:
+                # A phone that was frozen or cut off comes back, finds the task is no longer
+                # its own (its model calls are refused) and reports trouble. That is not the
+                # task's fault: a good result from it would still count, its errors do not.
+                return {"accepted": False, "tasks": self._next(worker_id, health, want)}
             if status == "ok":
                 blob = _j(result)
                 if len(blob) > self.policy["max_result_bytes"]:
@@ -564,6 +577,37 @@ class Hive:
                     break
                 self.cv.wait(timeout=min(1.0, left))
         return self.job(job_id, results)
+
+    def blob(self, path, offset=0, length=2 * 1024 * 1024):
+        """A piece of a file below --media-root, for a phone that has to look at it."""
+        if not self.media_root:
+            raise HiveError("no_media_root", "coordinator was started without --media-root")
+        root = os.path.realpath(self.media_root)
+        full = os.path.realpath(os.path.join(root, str(path)))
+        if full == root or os.path.commonpath([root, full]) != root:     # no ../, no symlink out
+            raise HiveError("forbidden", "outside the media folder")
+        if not os.path.isfile(full):
+            raise HiveError("not_found", str(path))
+        length = max(1, min(int(length), 4 * 1024 * 1024))
+        with open(full, "rb") as f:
+            f.seek(max(0, int(offset)))
+            data = f.read(length)
+        return {"size": os.path.getsize(full), "data": base64.b64encode(data).decode("ascii")}
+
+    def forget(self, job_id):
+        """Drop a finished job and its tasks. A client that has copied the results
+        calls this so that a million-row run does not pile up in the coordinator."""
+        with self._tx():
+            j = self._one("SELECT state FROM jobs WHERE id=?", (job_id,))
+            if not j:
+                return {"ok": False}
+            if j["state"] == "running":
+                raise HiveError("bad_request", "job is still running; cancel it first")
+            self.db.execute("DELETE FROM deps WHERE dep_id IN (SELECT id FROM tasks WHERE job_id=?)", (job_id,))
+            self.db.execute("DELETE FROM leases WHERE task_id LIKE ?", (job_id + ".%",))
+            self.db.execute("DELETE FROM tasks WHERE job_id=?", (job_id,))
+            self.db.execute("DELETE FROM jobs WHERE id=?", (job_id,))
+        return {"ok": True}
 
     def prune(self, older_than_seconds):
         """Delete finished jobs (and their tasks) older than the given age."""
@@ -650,6 +694,8 @@ class Hive:
                 raise HiveError("forbidden", "no lease on this task")
             job_id = task_id.rsplit(".", 1)[0]
             j = self._one("SELECT * FROM jobs WHERE id=?", (job_id,))
+            if not j:
+                raise HiveError("forbidden", "this job no longer exists")
             budget = _l(j["meta"], {}).get("budget_tokens")
             if budget and j["tokens_in"] + j["tokens_out"] >= budget:
                 raise HiveError("budget_exceeded", f"job token budget {budget} used up")

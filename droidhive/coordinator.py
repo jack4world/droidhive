@@ -31,6 +31,8 @@ def _routes(h: Hive):
         "/outputs": lambda b: h.outputs(b["job_id"], b.get("after", 0), b.get("limit", 200)),
         "/jobs": lambda b: {"jobs": h.jobs(b.get("limit", 50))},
         "/cancel": lambda b: h.cancel_job(b["job_id"]) or {"ok": True},
+        "/forget": lambda b: h.forget(b["job_id"]),
+        "/blob": lambda b: h.blob(b["path"], b.get("offset", 0), b.get("length", 2 * 1024 * 1024)),
         "/workers": lambda b: {"workers": h.workers()},
         "/stats": lambda b: h.stats(),
         "/events": lambda b: {"events": h.events(b.get("limit", 100), b.get("type"))},

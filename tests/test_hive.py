@@ -81,6 +81,49 @@ class TestHive(unittest.TestCase):
         self.assertEqual(h.job(j)["outputs"], {"a": "late"})
         self.assertEqual(h.lease("w2", {}, 1), [])
 
+    def test_trouble_from_a_phone_that_lost_the_task_does_not_count_against_the_task(self):
+        h = hive(lease_seconds=0.2)
+        j = h.submit_job("j", [{"key": "a", "kind": "echo", "max_attempts": 1}])
+        (t,) = h.lease("w1", {}, 1)
+        time.sleep(0.3)
+        h.reap()                                             # w1 froze; the task goes to w2
+        (again,) = h.lease("w2", {}, 1)
+        self.assertEqual(again["id"], t["id"])
+        with self.assertRaises(HiveError):                   # w1 thaws: its model call is refused...
+            h.llm_call("w1", t["id"], {"messages": []})
+        for status in ("error", "fatal"):                    # ...and it reports that as a failure
+            self.assertFalse(h.complete("w1", t["id"], status, error="no lease on this task")["accepted"])
+        task = h.db.execute("SELECT state, attempts FROM tasks WHERE id=?", (t["id"],)).fetchone()
+        self.assertEqual((task["state"], task["attempts"]), ("running", 0))
+        self.assertEqual([(w["failed"], w["quarantined"]) for w in h.workers() if w["id"] == "w1"], [(0, False)])
+        self.assertTrue(h.complete("w2", t["id"], "ok", result="fine")["accepted"])
+        self.assertEqual(h.job(j)["outputs"], {"a": "fine"})
+        # the phone that does hold it is still taken at its word
+        j2 = h.submit_job("j2", [{"key": "b", "kind": "echo", "max_attempts": 1}])
+        (b,) = h.lease("w2", {}, 1)
+        self.assertTrue(h.complete("w2", b["id"], "error", error="boom")["accepted"])
+        self.assertEqual(h.job(j2)["state"], "failed")
+
+    def test_a_task_that_keeps_making_progress_is_not_given_up_on(self):
+        def lose(h, checkpoint=None):
+            (t,) = h.lease("w1", {}, 1)
+            if checkpoint is not None:
+                h.checkpoint("w1", t["id"], checkpoint)
+            time.sleep(0.08)
+            h.reap()                                         # the phone vanished
+            return h.db.execute("SELECT state, losses FROM tasks WHERE id=?", (t["id"],)).fetchone()
+
+        h = hive(lease_seconds=0.05, max_losses=2)
+        h.submit_job("long", [{"key": "a", "kind": "echo"}])
+        for step in range(1, 9):                             # dropped eight times, one item further each time
+            row = lose(h, {"done": step})
+            self.assertEqual((row["state"], row["losses"]), ("ready", 1), step)
+        self.assertEqual(lose(h, {"done": 8})["losses"], 2)  # the same state again is not progress
+        self.assertEqual(lose(h)["state"], "failed")         # three in a row without any
+        h = hive(lease_seconds=0.05, max_losses=2)
+        h.submit_job("poison", [{"key": "a", "kind": "echo"}])
+        self.assertEqual([lose(h)["state"] for _ in range(3)], ["ready", "ready", "failed"])
+
     def test_yield_spawns_subtasks_and_resumes(self):
         h = hive()
         j = h.submit_job("j", [{"key": "root", "kind": "agent"}])

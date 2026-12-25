@@ -476,5 +476,133 @@ class TestSynth(unittest.TestCase):
         self.assertAlmostEqual(unrepaired / max(1, first_bad), noise["stubborn"], delta=0.06)
 
 
+class TestMeasuringARealModel(unittest.TestCase):
+    """The tools around a hand-labelled sample: the sheet, reading it back, the interval."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.rows, _ = synth.generate(400, seed=2)
+        self.src = lambda: iter(self.rows)
+
+    def test_label_sheet_is_a_random_sample_without_repeats(self):
+        from droidhive.extract import label_sheet
+        path = os.path.join(self.d, "labels.csv")
+        n = label_sheet(self.src, SCHEMA, path, 60, seed=1)
+        sheet = list(csv.DictReader(open(path, encoding="utf-8-sig", newline="")))
+        self.assertEqual((n, len(sheet)), (60, 60))
+        self.assertEqual(list(sheet[0]), ["id", "text", "topic", "sentiment", "hook", "has_cta", "keywords"])
+        self.assertTrue(all(r["topic"] == "" and r["text"].strip() for r in sheet))       # nothing pre-filled
+        self.assertEqual(len({RUN.text_key(r["text"]) for r in sheet}), 60)               # no text twice
+        by_id = {r["id"]: r for r in self.rows}
+        self.assertTrue(all(by_id[r["id"]]["text"][:2000] == r["text"] for r in sheet))
+        positions = sorted(int(r["id"][1:]) for r in sheet)
+        self.assertLess(positions[0], 60)
+        self.assertGreater(positions[-1], 340)                                             # from the whole file
+        again = os.path.join(self.d, "again.csv")
+        label_sheet(self.src, SCHEMA, again, 60, seed=1)
+        self.assertEqual(open(path, "rb").read(), open(again, "rb").read())               # same seed, same sheet
+        self.assertEqual(label_sheet(self.src, SCHEMA, again, 10 ** 6), len({RUN.text_key(r["text"])
+                                                                         for r in self.rows if r["text"].strip()}))
+        guide = open(os.path.join(self.d, "labels.guide.txt"), encoding="utf-8").read()
+        self.assertIn("产品测评 | 教程攻略", guide)
+        with self.assertRaises(RUN.InputError):
+            label_sheet(lambda: iter([{"id": "1", "text": "  "}]), SCHEMA, again)
+
+    def write(self, name, lines):
+        path = os.path.join(self.d, name)
+        with open(path, "w", encoding="utf-8-sig", newline="") as f:
+            f.write("\n".join(lines) + "\n")
+        return path
+
+    def test_reading_a_filled_in_sheet(self):
+        from droidhive.extract import load_gold
+        head = "id,text,topic,sentiment,hook,has_cta,keywords,备注"
+        gold = load_gold(self.write("g.csv", [
+            head,
+            'a,文本,教程攻略,正面,提问,是,咖啡机、教程,随手写的备注',
+            'b,文本, 其他 ,负面,,否,"入门, 技巧"',                # spaces, an empty cell, comma-separated
+            'c,文本,,,,,',                                        # not labelled: left out
+            'd,文本,产品测评,,,FALSE,']), SCHEMA)
+        self.assertEqual(gold, [
+            {"id": "a", "fields": {"topic": "教程攻略", "sentiment": "正面", "hook": "提问", "has_cta": True,
+                                   "keywords": ["咖啡机", "教程"]}},
+            {"id": "b", "fields": {"topic": "其他", "sentiment": "负面", "has_cta": False, "keywords": ["入门", "技巧"]}},
+            {"id": "d", "fields": {"topic": "产品测评", "has_cta": False}}])
+        with self.assertRaises(RUN.InputError) as e:              # a typo in a label must not pass silently
+            load_gold(self.write("bad.csv", [head, "a,文本,教程,正面,提问,是,", "b,文本,其他,还行,提问,也许,"]), SCHEMA)
+        for part in ("3 个格子", "第 2 行", "'教程'", "第 3 行"):
+            self.assertIn(part, str(e.exception))
+        with self.assertRaises(RUN.InputError) as e:
+            load_gold(self.write("empty.csv", [head, "a,文本,,,,,"]), SCHEMA)
+        self.assertIn("还没有填", str(e.exception))
+        with self.assertRaises(RUN.InputError):
+            load_gold(self.write("nocols.csv", ["id,text", "a,文本"]), SCHEMA)
+        with self.assertRaises(RUN.InputError):
+            load_gold(self.write("noid.csv", ["text,topic", "文本,其他"]), SCHEMA)
+        jsonl = os.path.join(self.d, "g.jsonl")
+        with open(jsonl, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"id": "a", "fields": GOOD}, ensure_ascii=False) + "\n\n")
+        self.assertEqual(load_gold(jsonl, SCHEMA), [{"id": "a", "fields": GOOD}])
+
+    def test_interval_gets_narrower_with_more_rows(self):
+        lo, hi = R.wilson(180, 200)
+        self.assertAlmostEqual(lo, 0.851, delta=0.002)            # textbook value for 180 of 200
+        self.assertAlmostEqual(hi, 0.934, delta=0.002)
+        self.assertEqual(R.wilson(0, 0), None)
+        self.assertEqual(R.wilson(20, 20)[1], 1.0)
+        self.assertLess(R.wilson(20, 20)[0], 0.85)                # 20 out of 20 is not proof of 100%
+        widths = [R.wilson(int(0.9 * n), n)[1] - R.wilson(int(0.9 * n), n)[0] for n in (50, 200, 2000)]
+        self.assertTrue(widths[0] > widths[1] > widths[2])
+        rng, inside = random.Random(4), 0
+        for _ in range(400):                                      # the interval covers the truth about 95% of the time
+            hits = sum(rng.random() < 0.9 for _ in range(200))
+            lo, hi = R.wilson(hits, 200)
+            inside += lo <= 0.9 <= hi
+        self.assertGreater(inside / 400, 0.92)
+
+    def test_report_lists_where_model_and_person_differ(self):
+        rows = rows_with({"教程攻略": [1, 2, 3], "其他": [4]})
+        gold = [{"id": "r0", "fields": {"topic": "教程攻略"}}, {"id": "r1", "fields": {"topic": "其他"}},
+                {"id": "r2", "fields": {"topic": "教程攻略", "has_cta": False}}, {"id": "zz", "fields": {"topic": "其他"}}]
+        s = R.aggregate(rows, SCHEMA, gold=gold)
+        a = s["accuracy"]
+        self.assertEqual((a["labelled"], a["compared"], a["counts"]["topic"]), (4, 3, [2, 3]))
+        self.assertEqual(a["interval"]["topic"], R.wilson(2, 3))
+        self.assertEqual([(d["id"], d["field"], d["model"], d["human"]) for d in a["disagreements"]],
+                         [("r1", "topic", "教程攻略", "其他"), ("r2", "has_cta", True, False)])
+        RUN.write_outputs(self.d, rows, SCHEMA, s)
+        differ = list(csv.DictReader(open(os.path.join(self.d, "disagreements.csv"), encoding="utf-8-sig", newline="")))
+        self.assertEqual([(d["id"], d["field"], d["model"], d["human"]) for d in differ],
+                         [("r1", "topic", "教程攻略", "其他"), ("r2", "has_cta", "true", "false")])
+        page = open(os.path.join(self.d, "report.html"), encoding="utf-8").read()
+        for part in ("95% 区间", "2 / 3", "标注了 4 条，其中 1 条没有参与比较", "disagreements.csv"):
+            self.assertIn(part, page)
+
+    def test_estimate_brackets_what_the_simulated_run_measures(self):
+        from droidhive.extract import estimate
+        e = estimate(self.src, SCHEMA, price_in=2, price_out=8)
+        texts = {RUN.text_key(r["text"]) for r in self.rows if r["text"].strip()}
+        self.assertEqual((e["rows"], e["distinct"], e["images"], e["videos"]), (400, len(texts), 0, 0))
+        self.assertLess(e["tokens"][0], e["tokens"][1])
+        self.assertLess(e["tokens_out"][1], e["tokens_in"][0])    # answers are short next to prompts
+        self.assertAlmostEqual(e["cost"][1], (e["tokens_in"][1] * 2 + e["tokens_out"][1] * 8) / 1e6, places=2)
+        llm = L_sim()
+        measured = sum(extract_one(llm, SCHEMA, r, meta={"mode": "extract", "sim": r["sim"], "schema": SCHEMA,
+                                                         "noise": {"wrong": 0, "offschema": 0, "broken": 0, "prose": 0}})["tokens"]
+                       for r in {RUN.text_key(r["text"]): r for r in self.rows if r["text"].strip()}.values())
+        self.assertTrue(e["tokens"][0] * 0.5 < measured < e["tokens"][1], (e["tokens"], measured))
+        rows = [{"id": "1", "text": "图", "image": "a.jpg", "video": ""}, {"id": "2", "text": "", "image": "", "video": "b.mp4"},
+                {"id": "3", "text": "", "image": "", "video": ""}]
+        m = estimate(lambda: iter(rows), SCHEMA, image_field="image", video_field="video", frames=8)
+        self.assertEqual((m["distinct"], m["images"], m["videos"], m["frames_per_video"]), (2, 1, 1, 8))
+        text_only = estimate(lambda: iter(rows[:2]), SCHEMA)
+        self.assertGreater(m["tokens_in"][1] - text_only["tokens_in"][1], 784 + 8 * 361 - 400)   # pictures dominate
+
+
+def L_sim():
+    from droidhive.agent.llm import Sim
+    return Sim()
+
+
 if __name__ == "__main__":
     unittest.main()

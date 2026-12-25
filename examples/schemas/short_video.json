@@ -1,0 +1,46 @@
+{
+  "name": "short_video",
+  "instructions": "这是一条短视频：有配文，并附有从视频里按时间顺序均匀抽取的几帧画面（没有声音）。请结合配文和画面判断。",
+  "fields": [
+    {
+      "name": "format",
+      "type": "enum",
+      "description": "视频的主要形式",
+      "options": ["真人口播", "产品展示", "教程演示", "剧情演绎", "生活记录", "图文混剪", "其他"]
+    },
+    {
+      "name": "setting",
+      "type": "enum",
+      "description": "主要拍摄场景",
+      "options": ["室内家居", "门店商场", "户外街头", "办公学习", "厨房餐饮", "棚拍纯色背景", "其他"]
+    },
+    {
+      "name": "person_on_screen",
+      "type": "bool",
+      "description": "画面里是否有人出镜"
+    },
+    {
+      "name": "product_visible",
+      "type": "bool",
+      "description": "画面里是否能清楚看到具体商品"
+    },
+    {
+      "name": "text_overlay",
+      "type": "bool",
+      "description": "画面上是否有字幕或花字"
+    },
+    {
+      "name": "first_frame_hook",
+      "type": "enum",
+      "description": "第一帧靠什么吸引人",
+      "options": ["大字标题", "人物特写", "产品特写", "前后对比", "场景全景", "其他"]
+    },
+    {
+      "name": "objects",
+      "type": "list",
+      "description": "画面里出现的主要物品",
+      "max_items": 5
+    }
+  ],
+  "cross": ["format", "first_frame_hook"]
+}

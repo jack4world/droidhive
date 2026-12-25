@@ -6,8 +6,10 @@ is a single self-contained HTML file with no scripts, safe to open anywhere:
 every piece of user text in it is escaped.
 """
 import html
+import math
 import re
 import statistics
+from array import array
 from collections import Counter
 from datetime import datetime
 
@@ -97,144 +99,253 @@ def detect_metrics(rows, exclude):
     return out[:4]
 
 
+def average_ranks(values):
+    """Rank of every value among the non-missing ones (1-based, ties share the
+    average rank); 0.0 where the value is missing (NaN). One sort for the whole
+    column, so testing every category afterwards costs a single pass."""
+    idx = [i for i, v in enumerate(values) if v == v]
+    idx.sort(key=values.__getitem__)
+    ranks = array("d", bytes(8 * len(values)))
+    i, n = 0, len(idx)
+    while i < n:
+        j = i
+        while j < n and values[idx[j]] == values[idx[i]]:
+            j += 1
+        r = (i + j + 1) / 2.0
+        for k in range(i, j):
+            ranks[idx[k]] = r
+        i = j
+    return ranks, n
+
+
+def wilson(hits, n, z=1.96):
+    """95% interval for a share measured on n rows."""
+    if not n:
+        return None
+    p = hits / n
+    mid = (p + z * z / (2 * n)) / (1 + z * z / n)
+    half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / (1 + z * z / n)
+    return [round(max(0.0, mid - half), 4), round(min(1.0, mid + half), 4)]
+
+
+class Aggregator:
+    """Feed it result rows one at a time; it keeps a few small numbers per row
+    (category codes, metric values), never the rows themselves, so a
+    million-row run is summarised in tens of megabytes."""
+
+    def __init__(self, schema, metrics=None, time_field=None, text_field="text", id_field="id",
+                 gold=None, min_n=MIN_N):
+        self.schema, self.min_n = schema, min_n
+        self.time_field, self.text_field, self.id_field = time_field, text_field, id_field
+        self.names = [f["name"] for f in schema["fields"]]
+        self.cat = [f for f in schema["fields"] if f["type"] in ("enum", "bool")]
+        self.listf = [f for f in schema["fields"] if f["type"] == "list"]
+        enums = [f for f in schema["fields"] if f["type"] == "enum"]
+        self.enums = {f["name"]: f for f in enums}
+        self.pair = tuple(schema.get("cross") or (enums[0]["name"], enums[1]["name"])) if len(enums) >= 2 else None
+        self.codes = {f["name"]: array("H") for f in self.cat}
+        self.labels = {f["name"]: [] for f in self.cat}
+        self.index = {f["name"]: {} for f in self.cat}
+        self.exclude = set(self.names) | {id_field, text_field, time_field, "status", "duplicate_of", "problems"}
+        self.metrics = list(metrics) if metrics is not None else None
+        self.vals = {m: array("d") for m in (self.metrics or [])}
+        self.hour = array("b")
+        self.listc = {f["name"]: Counter() for f in self.listf}
+        self.status, self.problems = Counter(), Counter()
+        self.rows = self.n_ok = 0
+        self.truth = {str(g["id"]): g["fields"] for g in gold} if gold else None
+        self.acc = {n: [0, 0] for n in self.names}
+        self.acc_both = self.acc_all = 0
+        self.differ = []                     # the first rows where model and person disagree
+        self.buffer, self.best = [], {}
+
+    def add(self, r):
+        self.rows += 1
+        self.status[r["status"]] += 1
+        if r.get("problems"):
+            for p in r["problems"].split("；"):
+                self.problems[p.split(":")[0] + ": " + ("不在可选值里" if "可选值" in p else p.split(": ", 1)[-1])] += 1
+        if r["status"] != "ok":
+            return
+        if self.metrics is None:               # decide which columns are metrics from the first rows
+            self.buffer.append(r)
+            if len(self.buffer) >= 2000:
+                self._detect()
+            return
+        self._ok(r)
+
+    def _detect(self):
+        self.metrics = detect_metrics(self.buffer, self.exclude)
+        self.vals = {m: array("d") for m in self.metrics}
+        buffered, self.buffer = self.buffer, []
+        for r in buffered:
+            self._ok(r)
+
+    def _ok(self, r):
+        self.n_ok += 1
+        for f in self.cat:
+            label = _label(r.get(f["name"]))
+            ix = self.index[f["name"]].get(label)
+            if ix is None:
+                ix = self.index[f["name"]][label] = len(self.labels[f["name"]])
+                self.labels[f["name"]].append(label)
+            self.codes[f["name"]].append(ix)
+        for m in self.metrics:
+            x = _num(r.get(m))
+            self.vals[m].append(float("nan") if x is None else x)
+        if self.time_field:
+            h = _hour(r.get(self.time_field))
+            self.hour.append(-1 if h is None else h)
+        for f in self.listf:
+            self.listc[f["name"]].update(r.get(f["name"]) or [])
+        if self.cat and self.metrics:
+            x = _num(r.get(self.metrics[0]))
+            if x is not None:
+                top = self.best.setdefault(self.codes[self.cat[0]["name"]][-1], [])
+                if len(top) < 2 or x > top[-1][0]:
+                    top.append((x, str(r[self.id_field]), str(r.get(self.text_field, ""))[:90]))
+                    top.sort(key=lambda t: -t[0])
+                    del top[2:]
+        if self.truth is not None:
+            t = self.truth.get(str(r[self.id_field]))
+            if t is not None:
+                self.acc_both += 1
+                hit = True
+                for n in self.names:
+                    if n not in t:
+                        continue
+                    a, b = r.get(n), t[n]
+                    same = set(a or []) == set(b or []) if isinstance(b, list) else a == b
+                    self.acc[n][0] += same
+                    self.acc[n][1] += 1
+                    hit &= same
+                    if not same and len(self.differ) < 2000:
+                        self.differ.append({"id": str(r[self.id_field]), "field": n, "model": a, "human": b,
+                                            "text": str(r.get(self.text_field) or "")[:300]})
+                self.acc_all += hit
+
+    def finish(self, run=None):
+        if self.metrics is None:
+            self._detect()
+        metrics, n_ok, min_n = self.metrics, self.n_ok, self.min_n
+        primary = metrics[0] if metrics else None
+        overall = {m: _stat([v for v in self.vals[m] if v == v]) for m in metrics}
+        ranked = {m: average_ranks(self.vals[m]) for m in metrics}
+        tested = []                          # every comparison this report makes
+
+        def categories(codes, labels, test=True, only=None):
+            k = len(labels)
+            counts = [0] * k
+            for c in codes:
+                if 0 <= c < k:
+                    counts[c] += 1
+            recs = [{"value": labels[c], "n": counts[c], "share": round(counts[c] / n_ok, 4) if n_ok else 0,
+                     "small": counts[c] < min_n, "metrics": {}} for c in range(k)]
+            for m in metrics:
+                vals, (ranks, total) = self.vals[m], ranked[m]
+                groups, rsum = [[] for _ in range(k)], [0.0] * k
+                for i, c in enumerate(codes):
+                    v = vals[i]
+                    if 0 <= c < k and v == v:
+                        groups[c].append(v)
+                        rsum[c] += ranks[i]
+                base = overall[m]["median"]
+                for c in range(k):
+                    st = _stat(groups[c])
+                    st["lift"] = round(st["median"] / base, 2) if st["median"] is not None and base else None
+                    st["z"], st["notable"] = 0.0, 0
+                    na, nb = len(groups[c]), total - len(groups[c])
+                    if test and not recs[c]["small"] and (only is None or m == only):
+                        if na >= 2 and nb >= 2:
+                            sd = (na * nb * (total + 1) / 12.0) ** 0.5
+                            st["z"] = round((rsum[c] - na * (total + 1) / 2.0) / sd, 2) if sd else 0.0
+                        tested.append(st)
+                    recs[c]["metrics"][m] = st
+            return sorted((r for r in recs if r["n"]), key=lambda r: (-r["n"], str(r["value"])))
+
+        fields = [{"name": f["name"], "description": f.get("description", f["name"]),
+                   "categories": categories(self.codes[f["name"]], self.labels[f["name"]])} for f in self.cat]
+        lists = [{"name": f["name"], "description": f.get("description", f["name"]),
+                  "top": [{"value": v, "n": n, "share": round(n / n_ok, 4) if n_ok else 0}
+                          for v, n in self.listc[f["name"]].most_common(20)]} for f in self.listf]
+
+        cross = crosstab = None
+        if self.pair:
+            a, b = self.pair
+            la, lb, ca, cb = self.labels[a], self.labels[b], self.codes[a], self.codes[b]
+            columns = list(self.enums[b]["options"]) + ([UNKNOWN] if UNKNOWN in lb else [])
+            tally = {}
+            for x, y in zip(ca, cb):
+                tally.setdefault(la[x], Counter())[lb[y]] += 1
+            crosstab = {"a": a, "b": b, "columns": columns, "rows": [
+                {"value": v, "n": sum(c.values()), "small": sum(c.values()) < min_n,
+                 "counts": {col: c.get(col, 0) for col in columns}}
+                for v, c in sorted(tally.items(), key=lambda kv: (-sum(kv[1].values()), kv[0]))]}
+            if primary:
+                combo_ix, combo_labels, codes = {}, [], array("l")
+                for x, y in zip(ca, cb):
+                    if la[x] == UNKNOWN or lb[y] == UNKNOWN:
+                        codes.append(-1)
+                        continue
+                    key = (x, y)
+                    if key not in combo_ix:
+                        combo_ix[key] = len(combo_labels)
+                        combo_labels.append(f"{la[x]} × {lb[y]}")
+                    codes.append(combo_ix[key])
+                combos = [c for c in categories(codes, combo_labels, test=False)
+                          if not c["small"] and c["metrics"][primary]["median"] is not None]
+                combos.sort(key=lambda c: -c["metrics"][primary]["median"])
+                cross = {"a": a, "b": b, "metric": primary, "top": combos[:5],
+                         "bottom": combos[-5:][::-1] if len(combos) > 5 else []}
+
+        hours = None
+        if self.time_field and primary and any(h >= 0 for h in self.hour):
+            cats = {c["value"]: c for c in categories(self.hour, list(range(24)), only=primary)}
+            hours = []
+            for h in range(24):
+                st = cats[h]["metrics"][primary] if h in cats else {"n": 0, "median": None, "notable": 0}
+                hours.append({"hour": h, "n": st["n"], "median": st["median"], "small": st["n"] < min_n, "stat": st})
+
+        examples = []
+        if fields and primary:
+            first = self.cat[0]["name"]
+            for c in fields[0]["categories"][:3]:
+                rows = self.best.get(self.index[first][c["value"]], [])
+                examples.append({"value": c["value"], "rows": [{"id": i, "text": t, "metric": x} for x, i, t in rows]})
+
+        accuracy = None
+        if self.truth is not None:
+            accuracy = {"labelled": len(self.truth), "compared": self.acc_both,
+                        "all_fields": round(self.acc_all / self.acc_both, 4) if self.acc_both else None,
+                        "fields": {n: round(c / t, 4) for n, (c, t) in self.acc.items() if t},
+                        "counts": {n: [c, t] for n, (c, t) in self.acc.items() if t},
+                        "interval": {n: wilson(c, t) for n, (c, t) in self.acc.items() if t},
+                        "disagreements": self.differ}
+
+        z_min = z_threshold(len(tested))
+        for st in tested:
+            st["notable"] = _notable(st, z_min)
+        for h in hours or []:
+            h["notable"] = h.pop("stat")["notable"]
+
+        st = self.status
+        summary = {
+            "title": self.schema.get("name", "extract"), "rows": self.rows, "status": dict(st),
+            "valid_rate": round(st["ok"] / max(1, st["ok"] + st["invalid"]), 4),
+            "metrics": metrics, "primary": primary, "overall": overall, "fields": fields, "lists": lists,
+            "cross": cross, "crosstab": crosstab, "hours": hours, "examples": examples, "accuracy": accuracy,
+            "problems": [{"what": k, "n": v} for k, v in self.problems.most_common(6)],
+            "run": run or {}, "min_n": min_n, "comparisons": len(tested), "z_min": z_min}
+        summary["findings"] = findings(summary)
+        return summary
+
+
 def aggregate(results, schema, metrics=None, time_field=None, text_field="text", id_field="id",
               gold=None, run=None, min_n=MIN_N):
-    names = [f["name"] for f in schema["fields"]]
-    ok = [r for r in results if r["status"] == "ok"]
-    exclude = set(names) | {id_field, text_field, time_field, "status", "duplicate_of", "problems"}
-    metrics = list(metrics) if metrics is not None else detect_metrics(ok, exclude)
-    primary = metrics[0] if metrics else None
-    overall = {m: _stat([x for x in (_num(r.get(m)) for r in ok) if x is not None]) for m in metrics}
-
-    values = {m: {id(r): _num(r.get(m)) for r in ok} for m in metrics}
-    tested = []                          # every comparison this report makes
-
-    def by_category(group, test=True, only=None):   # {label: rows} -> list of category records
-        out = []
-        for value, rs in group.items():
-            rec = {"value": value, "n": len(rs), "share": round(len(rs) / len(ok), 4) if ok else 0,
-                   "small": len(rs) < min_n, "metrics": {}}
-            mine = {id(r) for r in rs}
-            for m in metrics:
-                inside = [v for k, v in values[m].items() if k in mine and v is not None]
-                st = _stat(inside)
-                base = overall[m]["median"]
-                st["lift"] = round(st["median"] / base, 2) if st["median"] is not None and base else None
-                st["z"] = 0.0
-                st["notable"] = 0
-                if test and not rec["small"] and (only is None or m == only):
-                    st["z"] = rank_z(inside, [v for k, v in values[m].items() if k not in mine and v is not None])
-                    tested.append(st)
-                rec["metrics"][m] = st
-            out.append(rec)
-        return sorted(out, key=lambda c: (-c["n"], c["value"]))
-
-    fields, lists = [], []
-    for f in schema["fields"]:
-        if f["type"] in ("enum", "bool"):
-            group = {}
-            for r in ok:
-                group.setdefault(_label(r.get(f["name"])), []).append(r)
-            fields.append({"name": f["name"], "description": f.get("description", f["name"]),
-                           "categories": by_category(group)})
-        elif f["type"] == "list":
-            c = Counter(x for r in ok for x in (r.get(f["name"]) or []))
-            lists.append({"name": f["name"], "description": f.get("description", f["name"]),
-                          "top": [{"value": v, "n": n, "share": round(n / len(ok), 4) if ok else 0}
-                                  for v, n in c.most_common(20)]})
-
-    cross = crosstab = None
-    enums = [f for f in schema["fields"] if f["type"] == "enum"]
-    if len(enums) >= 2:                  # how one field splits across another, in counts
-        a, b = schema.get("cross") or (enums[0]["name"], enums[1]["name"])
-        columns = [o for o in next(f for f in enums if f["name"] == b)["options"]]
-        if any(r.get(b) is None for r in ok):
-            columns.append(UNKNOWN)
-        tally = {}
-        for r in ok:
-            tally.setdefault(_label(r.get(a)), Counter())[_label(r.get(b))] += 1
-        crosstab = {"a": a, "b": b, "columns": columns, "rows": [
-            {"value": v, "n": sum(c.values()), "small": sum(c.values()) < min_n,
-             "counts": {col: c.get(col, 0) for col in columns}}
-            for v, c in sorted(tally.items(), key=lambda kv: (-sum(kv[1].values()), kv[0]))]}
-    if len(enums) >= 2 and primary:
-        a, b = schema.get("cross") or (enums[0]["name"], enums[1]["name"])
-        group = {}
-        for r in ok:
-            if r.get(a) is not None and r.get(b) is not None:
-                group.setdefault(f"{r[a]} × {r[b]}", []).append(r)
-        combos = [c for c in by_category(group, test=False)
-                  if not c["small"] and c["metrics"][primary]["median"] is not None]
-        combos.sort(key=lambda c: -c["metrics"][primary]["median"])
-        cross = {"a": a, "b": b, "metric": primary, "top": combos[:5],
-                 "bottom": combos[-5:][::-1] if len(combos) > 5 else []}
-
-    hours = None
-    if time_field and primary:
-        group = {}
-        for r in ok:
-            h = _hour(r.get(time_field))
-            if h is not None:
-                group.setdefault(h, []).append(r)
-        if group:
-            hours = []
-            cats = {c["value"]: c for c in by_category(dict(group), only=primary)}
-            for h in range(24):
-                c = cats.get(h)
-                st = c["metrics"][primary] if c else {"n": 0, "median": None, "notable": 0}
-                hours.append({"hour": h, "n": st["n"], "median": st["median"], "small": st["n"] < min_n,
-                              "stat": st})
-
-    examples = []
-    if fields and primary:
-        f0 = fields[0]["name"]
-        for c in fields[0]["categories"][:3]:
-            rs = sorted((r for r in ok if _label(r.get(f0)) == c["value"] and _num(r.get(primary)) is not None),
-                        key=lambda r: -_num(r.get(primary)))[:2]
-            examples.append({"value": c["value"], "rows": [
-                {"id": str(r[id_field]), "text": str(r.get(text_field, ""))[:90], "metric": _num(r.get(primary))}
-                for r in rs]})
-
-    accuracy = None
-    if gold:
-        truth = {str(g["id"]): g["fields"] for g in gold}
-        per, both, all_ok = {n: [0, 0] for n in names}, 0, 0
-        for r in ok:
-            t = truth.get(str(r[id_field]))
-            if t is None:
-                continue
-            both += 1
-            hit = True
-            for n in names:
-                if n not in t:
-                    continue
-                a, b = r.get(n), t[n]
-                same = set(a or []) == set(b or []) if isinstance(b, list) else a == b
-                per[n][0] += same
-                per[n][1] += 1
-                hit &= same
-            all_ok += hit
-        accuracy = {"compared": both, "all_fields": round(all_ok / both, 4) if both else None,
-                    "fields": {n: round(c / t, 4) for n, (c, t) in per.items() if t}}
-
-    z_min = z_threshold(len(tested))
-    for st in tested:
-        st["notable"] = _notable(st, z_min)
-    for h in hours or []:
-        h["notable"] = h.pop("stat")["notable"]
-
-    status = Counter(r["status"] for r in results)
-    problems = Counter(p.split(":")[0] + ": " + ("不在可选值里" if "可选值" in p else p.split(": ", 1)[-1])
-                       for r in results if r.get("problems") for p in r["problems"].split("；"))
-    summary = {
-        "title": schema.get("name", "extract"), "rows": len(results), "status": dict(status),
-        "valid_rate": round(len(ok) / max(1, status["ok"] + status["invalid"]), 4),
-        "metrics": metrics, "primary": primary, "overall": overall, "fields": fields, "lists": lists,
-        "cross": cross, "crosstab": crosstab, "hours": hours, "examples": examples, "accuracy": accuracy,
-        "problems": [{"what": k, "n": v} for k, v in problems.most_common(6)],
-        "run": run or {}, "min_n": min_n, "comparisons": len(tested), "z_min": z_min}
-    summary["findings"] = findings(summary)
-    return summary
+    agg = Aggregator(schema, metrics, time_field, text_field, id_field, gold, min_n)
+    for r in results:
+        agg.add(r)
+    return agg.finish(run)
 
 
 def findings(s):
@@ -420,7 +531,8 @@ def render_html(s):
 
     add("<h2>数据质量</h2><div class=scroll><table><tr><th>状态<th>行数<th>说明</tr>")
     for key, what in (("ok", "已分析，答案符合字段要求"), ("invalid", "已分析，但修正一次后答案仍不合规，未计入统计"),
-                      ("failed", "所在批次没有完成，没有结果"), ("skipped", "文本为空，未分析"),
+                      ("failed", "没有结果：所在批次没有完成，或图片、视频读不了（原因见 problems 列）；再跑一次同样的命令只会重试这些行"),
+                      ("skipped", "既没有文字也没有图片、视频，未分析"),
                       ("unsampled", "抽样运行中未被抽到")):
         if st.get(key):
             add(f"<tr><td>{key}<td>{st[key]:,}<td style='text-align:left;white-space:normal'>{what}</tr>")
@@ -429,9 +541,20 @@ def render_html(s):
         add("<p class=muted>模型答案里最常见的问题：" + "；".join(f"{_e(p['what'])}（{p['n']} 次）" for p in s["problems"]) + "</p>")
     if s["accuracy"]:
         a = s["accuracy"]
-        add(f"<h2>与人工标注对比（{a['compared']:,} 条）</h2><div class=scroll><table><tr><th>字段<th>一致率</tr>"
-            + "".join(f"<tr><td>{_e(k)}<td>{_pct(v)}</tr>" for k, v in a["fields"].items())
-            + f"<tr><td>所有字段都一致<td>{_pct(a['all_fields'])}</tr></table></div>")
+        iv, ct = a.get("interval", {}), a.get("counts", {})
+        add(f"<h2>与人工标注对比（{a['compared']:,} 条）</h2>")
+        if a.get("labelled", a["compared"]) > a["compared"]:
+            add(f"<p class=muted>标注了 {a['labelled']:,} 条，其中 {a['labelled'] - a['compared']:,} 条没有参与比较"
+                "（模型答案不合规、没有结果，或不在这次的输入里）。一致率只按参与比较的行计算。</p>")
+        add("<div class=scroll><table><tr><th>字段<th>一致率<th>95% 区间<th>一致 / 比较</tr>"
+            + "".join(f"<tr><td>{_e(k)}<td>{_pct(v)}<td>"
+                      + (f"{_pct(iv[k][0])} – {_pct(iv[k][1])}" if iv.get(k) else "—")
+                      + f"<td>{ct[k][0]:,} / {ct[k][1]:,}</tr>" if k in ct else f"<tr><td>{_e(k)}<td>{_pct(v)}<td>—<td>—</tr>"
+                      for k, v in a["fields"].items())
+            + f"<tr><td>所有字段都一致<td>{_pct(a['all_fields'])}<td>—<td>—</tr></table></div>")
+        add("<p class=muted>区间的意思：样本只有这么多条，真实的一致率大概率落在这个范围里；样本越小范围越宽。"
+            + (f"不一致的 {len(a['disagreements']):,} 处逐条列在 disagreements.csv 里，值得看一遍："
+               "有时是模型错了，有时是标注或字段定义本身有歧义。" if a.get("disagreements") else "") + "</p>")
     add(f"<footer>由 DroidHive 生成 · 任务 {_e(run.get('job_id') or '—')} · 每批 {run.get('chunk', '—')} 条 · "
         f"每条文本平均 {_n(run.get('tokens_per_text'))} token</footer></main></html>")
     return "".join(P)

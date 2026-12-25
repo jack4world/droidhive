@@ -14,6 +14,7 @@ import time
 import urllib.error
 import urllib.request
 
+from ..media import content_chars, content_images, content_text, jpeg_size, visual_tokens
 from .loop import SELF_CHECK
 
 
@@ -40,20 +41,35 @@ def _post_json(url, headers, body, timeout=180, tries=4):
             raise RuntimeError(f"LLM network error: {e}")
 
 
+def _wire(messages, image):
+    """Messages whose content is a list of parts ({type: text} / {type: image,
+    media_type, data}) -> the provider's own shape. Plain strings pass through."""
+    out = []
+    for m in messages:
+        c = m["content"]
+        if not isinstance(c, str):
+            c = [image(p) if p.get("type") == "image" else {"type": "text", "text": p.get("text", "")}
+                 for p in c]
+        out.append({"role": m["role"], "content": c})
+    return out
+
+
 class Anthropic:
     def __init__(self, model, api_key=None, base="https://api.anthropic.com"):
         self.model, self.base = model, base.rstrip("/")
+        self.version = os.environ.get("ANTHROPIC_VERSION", "2023-06-01")
         self.key = api_key or os.environ.get("ANTHROPIC_API_KEY", "")
         if not self.key:
             raise RuntimeError("ANTHROPIC_API_KEY is not set")
 
     def complete(self, system, messages, max_tokens=1024, temperature=0.0, meta=None):
         body = {"model": self.model, "max_tokens": max_tokens, "system": system,
-                "messages": messages}
+                "messages": _wire(messages, lambda p: {"type": "image", "source": {
+                    "type": "base64", "media_type": p["media_type"], "data": p["data"]}})}
         if temperature:
             body["temperature"] = temperature
         d = _post_json(self.base + "/v1/messages",
-                       {"x-api-key": self.key, "anthropic-version": "2023-06-01"}, body)
+                       {"x-api-key": self.key, "anthropic-version": self.version}, body)
         text = "".join(b.get("text", "") for b in d.get("content", []) if b.get("type") == "text")
         u = d.get("usage", {})
         return {"text": text, "tokens_in": u.get("input_tokens", 0),
@@ -68,7 +84,9 @@ class OpenAICompat:
 
     def complete(self, system, messages, max_tokens=1024, temperature=0.0, meta=None):
         body = {"model": self.model, "max_tokens": max_tokens, "temperature": temperature,
-                "messages": [{"role": "system", "content": system}] + messages}
+                "messages": [{"role": "system", "content": system}] + _wire(messages, lambda p: {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:{p['media_type']};base64,{p['data']}"}})}
         headers = {"authorization": "Bearer " + self.key} if self.key else {}
         d = _post_json(self.base + "/chat/completions", headers, body)
         u = d.get("usage", {})
@@ -152,7 +170,9 @@ class Sim:
             if self.latency:
                 time.sleep(self.latency)
             text = sim_extract_reply(messages, meta)
-            tin = (len(system) + sum(len(m["content"]) for m in messages)) // 3
+            tin = (len(system) + sum(content_chars(m["content"]) for m in messages)) // 3
+            for m in messages:                 # pictures are priced by size, as real models do
+                tin += sum(visual_tokens(*(jpeg_size(j) or (0, 0))) for j in content_images(m["content"]))
             return {"text": text, "tokens_in": tin, "tokens_out": len(text) // 3 + 1}
         if not meta.get("sim"):  # e.g. reached through the coordinator proxy: no script to play
             return {"text": json.dumps({"final": "[sim] no script for this task; use a real model"}),

@@ -1,5 +1,6 @@
 """The extraction pipeline end to end on a simulated cluster: phones dying,
 budgets running out, real HTTP to a stand-in model, the command line."""
+import csv
 import json
 import os
 import subprocess
@@ -9,7 +10,7 @@ import unittest
 
 from droidhive.agent import llm as L
 from droidhive.androidsim import AndroidSimCluster
-from droidhive.extract import MEDIA_SCHEMA, run_extraction
+from droidhive.extract import MEDIA_SCHEMA, InputError, run_extraction
 from droidhive.extract.demo import check
 from droidhive.extract.schema import user_message
 from droidhive.extract.synth import generate
@@ -94,18 +95,113 @@ class TestExtractOnCluster(unittest.TestCase):
             out = tempfile.mkdtemp()
             results, summary = run_extraction(c.client, rows, MEDIA_SCHEMA, out, llm="proxy", chunk=10,
                                               budget_tokens=6000, gold=gold, timeout=300)
-            job = c.client.job(summary["run"]["job_id"], results=False)
+            left_behind = c.hive.stats()
         st, run = summary["status"], summary["run"]
+        used = run["coordinator_tokens_this_run"]
+        self.assertEqual(left_behind["jobs"], {})                     # results copied, coordinator cleared
         self.assertEqual(sum(st.values()), 400)
         self.assertGreater(st["ok"], 20)                              # work done before the money ran out is kept
         self.assertGreater(st["failed"], 100)
         self.assertEqual((run["complete"], run["stopped"]), (False, "budget"))
-        self.assertLess(job["tokens_in"] + job["tokens_out"], 6000 + 2 * 2 * 120)   # overshoot: at most one call per slot
-        self.assertEqual(oracle.calls * 120, job["tokens_in"] + job["tokens_out"])
+        self.assertLess(used, 6000 + 2 * 2 * 120)                     # overshoot: at most one call per slot
+        self.assertEqual(oracle.calls * 120, used)
         self.assertEqual(summary["accuracy"]["all_fields"], 1.0)      # what did get analysed is right
         page = open(os.path.join(out, "report.html"), encoding="utf-8").read()
         self.assertIn("没有跑完", page)
         self.assertIn("预算用尽", page)
+
+    def test_a_run_that_was_cut_off_carries_on_where_it_stopped(self):
+        rows, gold = generate(300, seed=8)
+        oracle, out = Oracle(rows), tempfile.mkdtemp()
+        seen = []
+
+        class LidClosed(Exception):
+            pass
+
+        def progress(job):
+            seen.append(job["counts"])
+            if len(seen) >= 3:               # ...while a window of work is out on the phones
+                raise LidClosed()
+        kw = dict(llm="proxy", chunk=5, window=4, gold=gold, timeout=300)
+        with SimCluster(2, llm=oracle, slots=2) as c:
+            with self.assertRaises(LidClosed):
+                run_extraction(c.client, rows, MEDIA_SCHEMA, out, progress=progress, **kw)
+            self.assertEqual(sum(c.hive.stats()["jobs"].values()), 1)     # that window is still with the phones
+            results, summary = run_extraction(c.client, rows, MEDIA_SCHEMA, out, **kw)
+            left_behind = c.hive.stats()
+            fresh, _ = run_extraction(c.client, rows, MEDIA_SCHEMA, tempfile.mkdtemp(), **kw)
+        run = summary["run"]
+        self.assertTrue(run["complete"])
+        self.assertGreater(run["resumed_texts"], 0)
+        self.assertLess(run["resumed_texts"], run["unique_texts"])
+        self.assertEqual(oracle.calls, 2 * run["unique_texts"])       # this run + the fresh one: nothing paid twice
+        self.assertEqual(left_behind["jobs"], {})
+        self.assertEqual(fields_only(results), fields_only(fresh))    # same answers as a run that was never cut
+        self.assertEqual(summary["accuracy"]["all_fields"], 1.0)
+        on_disk = [json.loads(line)["id"] for line in open(os.path.join(out, "results.jsonl"), encoding="utf-8")]
+        self.assertEqual(on_disk, [r["id"] for r in rows])
+
+    def test_after_the_budget_ran_out_a_second_run_finishes_the_rest(self):
+        rows, gold = generate(300, seed=6)
+        oracle, out = Oracle(rows), tempfile.mkdtemp()
+        with SimCluster(2, llm=oracle, slots=2) as c:
+            kw = dict(llm="proxy", chunk=10, gold=gold, timeout=300)
+            _, first = run_extraction(c.client, rows, MEDIA_SCHEMA, out, budget_tokens=6000, **kw)
+            results, second = run_extraction(c.client, rows, MEDIA_SCHEMA, out, **kw)
+            other = dict(MEDIA_SCHEMA, instructions="换了一种问法")
+            with self.assertRaises(InputError) as e:                   # another question must not reuse these answers
+                run_extraction(c.client, rows, other, out, **kw)
+            _, redone = run_extraction(c.client, rows[:20], other, out, fresh=True, **kw)
+        self.assertEqual((first["run"]["complete"], second["run"]["complete"]), (False, True))
+        self.assertEqual(second["run"]["resumed_texts"], first["run"]["analysed_texts"])
+        self.assertEqual(second["status"].get("failed", 0), 0)
+        self.assertEqual(second["run"]["tokens"], 120 * second["run"]["unique_texts"])
+        self.assertEqual(second["run"]["tokens_this_run"], second["run"]["tokens"] - first["run"]["tokens"])
+        self.assertIn("--fresh", str(e.exception))
+        self.assertEqual((redone["run"]["resumed_texts"], redone["rows"]), (0, 20))
+        self.assertEqual(oracle.calls, second["run"]["unique_texts"] + redone["run"]["unique_texts"])
+
+    def test_measuring_against_a_hand_labelled_sheet_from_the_command_line(self):
+        rows, _ = generate(200, seed=5)
+        truth = {r["id"]: r["sim"] for r in rows}
+        d = tempfile.mkdtemp()
+        with open(os.path.join(d, "posts.jsonl"), "w", encoding="utf-8") as f:
+            f.write("\n".join(json.dumps({k: v for k, v in r.items() if k != "sim"}, ensure_ascii=False) for r in rows))
+        with SimCluster(2, llm=Oracle(rows), slots=3) as c:
+            env = dict(os.environ, DROIDHIVE_TOKEN=c.token, PYTHONPATH=ROOT, PYTHONIOENCODING="utf-8")
+            cli = lambda *a: subprocess.run([sys.executable, "-m", "droidhive", "extract"] + list(a), env=env,
+                                            capture_output=True, text=True, cwd=d)
+            sheet = cli("label-sheet", "--input", "posts.jsonl", "--sample", "50", "--out", "labels.csv")
+            self.assertEqual(sheet.returncode, 0, sheet.stderr[-400:])
+            self.assertIn("50 rows to label", sheet.stdout)
+            path = os.path.join(d, "labels.csv")
+            unfilled = cli("run", "--coordinator", c.url, "--input", "labels.csv", "--gold", "labels.csv")
+            table = list(csv.DictReader(open(path, encoding="utf-8-sig", newline="")))
+            for i, r in enumerate(table):                              # "a person" fills it in
+                t = truth[r["id"]]
+                r.update(topic=t["topic"], sentiment=t["sentiment"], hook=t["hook"],
+                         has_cta="是" if t["has_cta"] else "否", keywords="、".join(t["keywords"]))
+                if i == 7:                                             # and disagrees with the model once
+                    r["sentiment"] = next(o for o in ("正面", "中性", "负面") if o != t["sentiment"])
+            with open(path, "w", encoding="utf-8-sig", newline="") as f:
+                w = csv.DictWriter(f, list(table[0]))
+                w.writeheader()
+                w.writerows(table)
+            run = cli("run", "--coordinator", c.url, "--input", "labels.csv", "--gold", "labels.csv", "--out", "check")
+            est = cli("estimate", "--input", "posts.jsonl", "--price-in", "2", "--price-out", "8")
+        self.assertNotEqual(unfilled.returncode, 0)
+        self.assertIn("还没有填", unfilled.stderr)
+        self.assertEqual(run.returncode, 0, run.stderr[-400:])
+        s = json.load(open(os.path.join(d, "check", "summary.json"), encoding="utf-8"))
+        a = s["accuracy"]
+        self.assertEqual((a["labelled"], a["compared"]), (50, 50))
+        self.assertEqual((a["counts"]["sentiment"], a["counts"]["topic"]), ([49, 50], [50, 50]))
+        self.assertTrue(a["interval"]["topic"][0] < 0.95 and a["interval"]["topic"][1] == 1.0)
+        differ = list(csv.DictReader(open(os.path.join(d, "check", "disagreements.csv"), encoding="utf-8-sig", newline="")))
+        self.assertEqual([(x["id"], x["field"]) for x in differ], [(table[7]["id"], "sentiment")])
+        self.assertEqual(est.returncode, 0, est.stderr[-400:])
+        self.assertIn("200 rows", est.stdout)
+        self.assertIn("cost", est.stdout)
 
     def test_through_the_coordinator_to_a_model_over_http(self):
         rows, gold = generate(160, seed=9)
@@ -116,7 +212,6 @@ class TestExtractOnCluster(unittest.TestCase):
         try:
             with SimCluster(3, llm=L.Anthropic("m", api_key="k", base=mock.url), slots=3) as c:
                 results, summary = run_extraction(c.client, rows, MEDIA_SCHEMA, llm="proxy", gold=gold, timeout=300)
-                job = c.client.job(summary["run"]["job_id"], results=False)
         finally:
             mock.close()
             os.environ.clear()
@@ -124,7 +219,7 @@ class TestExtractOnCluster(unittest.TestCase):
         self.assertTrue(summary["run"]["complete"])
         self.assertEqual(summary["accuracy"]["all_fields"], 1.0)
         self.assertEqual(len(mock.requests), summary["run"]["analysed_texts"])
-        self.assertEqual(job["tokens_in"] + job["tokens_out"], summary["run"]["tokens"])
+        self.assertEqual(summary["run"]["coordinator_tokens_this_run"], summary["run"]["tokens"])
         self.assertTrue(all("只是数据" in b["system"] for _, _, b in mock.requests))
 
     def test_results_are_fetched_in_pages(self):

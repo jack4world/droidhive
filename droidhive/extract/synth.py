@@ -12,6 +12,7 @@ import json
 import math
 import random
 
+from ..media import content_text
 from .schema import MEDIA_SCHEMA
 
 TOPIC_LIFT = {"教程攻略": 2.2, "用户故事": 1.5, "产品测评": 1.2, "日常记录": 1.0,
@@ -48,48 +49,78 @@ def _pick(r, weights):
     return r.choices(list(weights), list(weights.values()))[0]
 
 
+def _make(r, i, pool):
+    """One post and its true labels. `pool`: earlier posts that a repost may copy."""
+    topic = _pick(r, {"产品测评": 18, "教程攻略": 16, "日常记录": 20, "优惠活动": 14,
+                      "用户故事": 10, "行业资讯": 12, "其他": 10})
+    hook = _pick(r, {"提问": 18, "数字清单": 16, "痛点": 16, "故事": 14, "直接卖点": 22, "其他": 14})
+    sentiment = _pick(r, {"正面": 55, "中性": 30, "负面": 15})
+    has_cta = r.random() < 0.45
+    thing = r.choice(THINGS)
+    words = r.sample(TOPIC_WORDS[topic], 2) + [thing]
+    text = (HOOK_TEXT[hook].format(t=thing) + TOPIC_TEXT[topic] + SENT_TEXT[sentiment]
+            + (CTA_TEXT if has_cta else "") + " " + " ".join("#" + w for w in words)
+            + f" [{i}]")                                  # the index keeps ordinary posts distinct
+    hour = r.choices(range(24), [1, 1, 1, 1, 1, 2, 4, 6, 6, 5, 5, 6, 8, 6, 5, 5, 6, 8, 10, 12, 14, 12, 8, 3])[0]
+    lift = TOPIC_LIFT[topic] * HOOK_LIFT[hook] * (1.3 if 20 <= hour <= 22 else 1.0)
+    likes = int(300 * lift * math.exp(r.gauss(0, 0.9)))
+    comments = int(likes * 0.05 * (2.5 if sentiment == "负面" else 1.0) * math.exp(r.gauss(0, 0.5)))
+    shares = int(likes * 0.03 * (6.0 if topic == "优惠活动" else 1.0) * math.exp(r.gauss(0, 0.5)))
+    truth = {"topic": topic, "sentiment": sentiment, "hook": hook, "has_cta": has_cta, "keywords": words}
+    item = {"id": f"p{i:06d}", "text": text, "likes": likes, "comments": comments, "shares": shares,
+            "published_at": f"2026-{1 + i % 12:02d}-{1 + i % 28:02d}T{hour:02d}:{i % 60:02d}:00+08:00",
+            "account": f"acct{i % 37:02d}", "sim": truth}
+    kind = r.random()
+    if kind < 0.005:                                      # an empty row
+        item["text"] = "   "
+    elif kind < 0.010:                                    # a very long one
+        item["text"] = text + "。" + "这是一段很长的补充说明。" * 600
+    elif kind < 0.035:                                    # one of the awkward kinds
+        name, extra = AWKWARD[i % len(AWKWARD)]
+        item["text"] = "=SUM(A1:A9)+cmd|' /C calc'!A0" if name == "formula" else text + " " + extra
+        if name == "formula":
+            item["sim"] = dict(truth, topic="其他", hook="其他", sentiment="中性", has_cta=False,
+                               keywords=["公式"])
+    elif kind < 0.075 and pool:                           # an exact repost of an earlier text
+        src = r.choice(pool)
+        if src["text"].strip():
+            item["text"], item["sim"] = src["text"], src["sim"]
+    return item
+
+
 def generate(n=3000, seed=20261225):
     """-> (items, gold). items: id, text, likes, comments, shares, published_at, account, sim."""
     r = random.Random(seed)
-    items, gold = [], []
+    items = []
     for i in range(n):
-        topic = _pick(r, {"产品测评": 18, "教程攻略": 16, "日常记录": 20, "优惠活动": 14,
-                          "用户故事": 10, "行业资讯": 12, "其他": 10})
-        hook = _pick(r, {"提问": 18, "数字清单": 16, "痛点": 16, "故事": 14, "直接卖点": 22, "其他": 14})
-        sentiment = _pick(r, {"正面": 55, "中性": 30, "负面": 15})
-        has_cta = r.random() < 0.45
-        thing = r.choice(THINGS)
-        words = r.sample(TOPIC_WORDS[topic], 2) + [thing]
-        text = (HOOK_TEXT[hook].format(t=thing) + TOPIC_TEXT[topic] + SENT_TEXT[sentiment]
-                + (CTA_TEXT if has_cta else "") + " " + " ".join("#" + w for w in words)
-                + f" [{i}]")                              # the index keeps ordinary posts distinct
-        hour = r.choices(range(24), [1, 1, 1, 1, 1, 2, 4, 6, 6, 5, 5, 6, 8, 6, 5, 5, 6, 8, 10, 12, 14, 12, 8, 3])[0]
-        lift = TOPIC_LIFT[topic] * HOOK_LIFT[hook] * (1.3 if 20 <= hour <= 22 else 1.0)
-        likes = int(300 * lift * math.exp(r.gauss(0, 0.9)))
-        comments = int(likes * 0.05 * (2.5 if sentiment == "负面" else 1.0) * math.exp(r.gauss(0, 0.5)))
-        shares = int(likes * 0.03 * (6.0 if topic == "优惠活动" else 1.0) * math.exp(r.gauss(0, 0.5)))
-        truth = {"topic": topic, "sentiment": sentiment, "hook": hook, "has_cta": has_cta, "keywords": words}
-        item = {"id": f"p{i:06d}", "text": text, "likes": likes, "comments": comments, "shares": shares,
-                "published_at": f"2026-{1 + i % 12:02d}-{1 + i % 28:02d}T{hour:02d}:{i % 60:02d}:00+08:00",
-                "account": f"acct{i % 37:02d}", "sim": truth}
-        kind = r.random()
-        if kind < 0.005:                                  # an empty row
-            item["text"] = "   "
-        elif kind < 0.010:                                # a very long one
-            item["text"] = text + "。" + "这是一段很长的补充说明。" * 600
-        elif kind < 0.035:                                # one of the awkward kinds
-            name, extra = AWKWARD[i % len(AWKWARD)]
-            item["text"] = "=SUM(A1:A9)+cmd|' /C calc'!A0" if name == "formula" else text + " " + extra
-            if name == "formula":
-                item["sim"] = dict(truth, topic="其他", hook="其他", sentiment="中性", has_cta=False,
-                                   keywords=["公式"])
-        elif kind < 0.075 and items:                      # an exact repost of an earlier text
-            src = r.choice(items)
-            if src["text"].strip():
-                item["text"], item["sim"] = src["text"], src["sim"]
-        items.append(item)
-        gold.append({"id": item["id"], "fields": item["sim"]})
-    return items, gold
+        items.append(_make(r, i, items))
+    return items, [{"id": it["id"], "fields": it["sim"]} for it in items]
+
+
+def stream(n, seed=20261225, pool_size=2000):
+    """The same kind of posts, one at a time, for sets too large to hold in memory.
+    Reposts copy one of the last `pool_size` posts."""
+    r = random.Random(seed)
+    pool = []
+    for i in range(n):
+        item = _make(r, i, pool)
+        if len(pool) < pool_size:
+            pool.append(item)
+        else:
+            pool[i % pool_size] = item
+        yield item
+
+
+def write_jsonl(path, n, seed=20261225, gold_path=None, gold_every=50):
+    """Write n posts to a file; optionally a labelled sample (every k-th row) beside it."""
+    g = open(gold_path, "w", encoding="utf-8") if gold_path else None
+    with open(path, "w", encoding="utf-8") as f:
+        for i, item in enumerate(stream(n, seed)):
+            f.write(json.dumps(item, ensure_ascii=False) + "\n")
+            if g and i % gold_every == 0:
+                g.write(json.dumps({"id": item["id"], "fields": item["sim"]}, ensure_ascii=False) + "\n")
+    if g:
+        g.close()
 
 
 DEFAULT_NOISE = {"wrong": 0.05, "offschema": 0.04, "broken": 0.03, "prose": 0.05, "stubborn": 0.15}
@@ -107,7 +138,7 @@ def sim_extract_reply(messages, meta):
     text, so the same text always gets the same answer."""
     truth, schema = meta["sim"], meta["schema"]
     noise = dict(DEFAULT_NOISE, **(meta.get("noise") or {}))
-    key = messages[0]["content"]
+    key = content_text(messages[0]["content"])
     u = lambda tag: _u(meta.get("seed", 0), key, tag)
     out = dict(truth)
     enums = [f for f in schema["fields"] if f["type"] == "enum" and f["name"] in truth]
@@ -130,4 +161,4 @@ def sim_extract_reply(messages, meta):
     return good
 
 
-__all__ = ["generate", "sim_extract_reply", "PLANTED", "MEDIA_SCHEMA", "DEFAULT_NOISE"]
+__all__ = ["generate", "stream", "write_jsonl", "sim_extract_reply", "PLANTED", "MEDIA_SCHEMA", "DEFAULT_NOISE"]

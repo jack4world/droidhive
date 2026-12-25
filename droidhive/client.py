@@ -14,6 +14,9 @@ class Client:
     def job(self, job_id, results=True):
         return self.http.post("/job", {"job_id": job_id, "results": results})
 
+    def forget(self, job_id):
+        return self.http.post("/forget", {"job_id": job_id})
+
     def iter_outputs(self, job_id, page=200):
         """Yield {key, state, result, error} for every finished output task, paged."""
         after = 0

@@ -9,3 +9,9 @@ bench/lang/server_rs
 bench/lang/rsserver/target/
 bench/lang/cpu/k_*
 *.class
+extract_demo/
+extract_media_demo/
+extract_out/
+work.db*
+labels.csv
+labels.guide.txt

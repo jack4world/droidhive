@@ -19,10 +19,17 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
+      - name: ffmpeg, for the picture and video tests
+        run: sudo apt-get update -q && sudo apt-get install -yq ffmpeg
       - run: python -m unittest discover -s tests -t .
+        env:
+          DROIDHIVE_REQUIRE_MEDIA: "1"      # fail, do not skip, if ffmpeg is missing
       - run: python -m droidhive sim
       - run: python bench/android_sim.py --scale 2
       - run: python -m droidhive extract demo --items 3000 --android --out extract_demo
+      - run: python -m droidhive extract demo --media --chaos 0.5 --out extract_media_demo
+      - name: 200,000 rows read as a stream, cut off once and resumed
+        run: python bench/extract_scale.py --items 200000 --interrupt
       - uses: actions/upload-artifact@v4
         with:
           name: extract-demo-report-py${{ matrix.python }}
@@ -36,12 +43,14 @@ jobs:
         run: |
           docker run --rm -v "$PWD":/work:ro termux/termux-docker:x86_64 bash -c '
             set -e
-            apt update && apt install -yq python
+            apt update && apt install -yq python ffmpeg
             cp -r /work "$HOME/droidhive" && cd "$HOME/droidhive"
             python -m droidhive doctor
-            python -m unittest tests.test_hive tests.test_agent tests.test_evolve tests.test_android tests.test_extract tests.test_llm
+            export DROIDHIVE_REQUIRE_MEDIA=1
+            python -m unittest tests.test_hive tests.test_agent tests.test_evolve tests.test_android tests.test_extract tests.test_llm tests.test_media
             python -m droidhive sim --workers 3 --size 300000 --chunks 12 --subtasks 6
             python -m droidhive extract demo --items 800 --out "$HOME/extract_demo"
+            python -m droidhive extract demo --media --chaos 0.3 --out "$HOME/extract_media_demo"
           '
 
   android:
