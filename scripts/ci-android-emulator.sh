@@ -36,7 +36,8 @@ termux() {
 # `pkg` picks a mirror at random and some are caught mid-sync; pin the main one and retry.
 termux "echo deb https://packages-cf.termux.dev/apt/termux-main stable main > $T_PREFIX/etc/apt/sources.list"
 install() {
-  termux "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get -y -o Dpkg::Options::=--force-confold upgrade && apt-get install -y $1"
+  # `yes` and the two dpkg options: an upgrade must never stop to ask about a config file
+  termux "apt-get update && yes | DEBIAN_FRONTEND=noninteractive apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold upgrade && yes | apt-get install -y $1"
 }
 install python || { sleep 30; install python; } || { sleep 90; install python; }
 
