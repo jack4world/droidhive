@@ -64,6 +64,8 @@ class SimCluster:
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         env = dict(os.environ, DROIDHIVE_TOKEN=self.token,
                    PYTHONPATH=root + os.pathsep + os.environ.get("PYTHONPATH", ""))
+        for secret in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY"):   # phones never hold the model key,
+            env.pop(secret, None)                                 # pretend ones included
         argv = [sys.executable, "-m", "droidhive", "worker", "--coordinator", self.url,
                 "--name", f"phone{i:02d}", "--state-dir", os.path.join(self.dir, f"w{i}"),
                 "--slots", str(self.slots), "--allow-code", "--quiet",

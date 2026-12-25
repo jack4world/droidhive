@@ -104,7 +104,11 @@ def cmd_extract(a):
         return
     if a.action == "demo" and a.media:
         from .extract.visual import media_demo
-        ok, _ = media_demo(a.out if a.out != "extract_out" else "extract_media_demo", chaos=a.chaos)
+        out = a.out if a.out != "extract_out" else ("media_real_check" if a.real else "extract_media_demo")
+        ok, _ = media_demo(out, chaos=a.chaos, real=a.real)
+        if a.real:
+            print("RESULT:", "pictures and video frames reach the real model and it answers" if ok else "CHECK FAILED")
+            sys.exit(0 if ok else 1)
         print("RESULT:", "all checks passed" if ok else "CHECK FAILED")
         sys.exit(0 if ok else 1)
     if a.action == "demo":
@@ -419,6 +423,8 @@ def main(argv=None):
     s.add_argument("--video-field", help="column holding a video, same forms; the phone sends evenly spaced frames")
     s.add_argument("--frames", type=int, default=4, help="frames taken from each video (1-16)")
     s.add_argument("--media", action="store_true", help="demo: check the picture and video path instead")
+    s.add_argument("--real", action="store_true",
+                   help="demo --media: let the model configured in this terminal (DROIDHIVE_LLM, key) answer")
     s.set_defaults(fn=cmd_extract)
 
     s = sub.add_parser("doctor", help="run on a phone: what DroidHive can see and use there")

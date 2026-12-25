@@ -179,29 +179,135 @@ def check(rows, expected, results, summary, oracle, image_side=media.IMAGE_SIDE,
     ]
 
 
-def media_demo(out_dir="extract_media_demo", images=12, videos=6, workers=3, chaos=0.0, log=print):
-    """End to end on this machine: draw media, run it through real worker processes, check."""
+class Recorder:
+    """Sits in front of a real model: passes every call through, and notes how many
+    pictures went out and how large they were."""
+
+    def __init__(self, llm):
+        self.llm, self.lock = llm, threading.Lock()
+        self.calls, self.sizes, self.errors = 0, [], []
+
+    def complete(self, system, messages, **kw):
+        sizes = [media.jpeg_size(j) for m in messages[:1] for j in media.content_images(m["content"])]
+        with self.lock:
+            self.calls += 1
+            if len(messages) == 1:                 # a repair turn carries the same pictures again
+                self.sizes += sizes
+        try:
+            return self.llm.complete(system, messages, **kw)
+        except Exception as e:
+            with self.lock:
+                self.errors.append(str(e)[:300])
+            raise
+
+
+def colors_in(value):
+    """The colour words in an answer, in order: '红色 > 绿色' -> ['红', '绿']"""
+    return [ch for ch in str(value or "") if ch in COLORS]
+
+
+def check_real(rows, expected, results, summary, rec):
+    """The same media, but a real model answering. Two kinds of line:
+    the plumbing (must hold) and how well the model did (reported as counts)."""
+    by_id = {r["id"]: r for r in results}
+    good = {k: v for k, v in expected.items() if isinstance(v, dict)}
+    bad = {k: v for k, v in expected.items() if isinstance(v, str) and v != "skipped"}
+    with_pics = {k: v for k, v in good.items() if v["pictures"]}
+    answered = {k for k in good if by_id[k]["status"] == "ok"}
+    failed = [k for k in good if by_id[k]["status"] == "failed"]
+    unexplained = [k for k, why in bad.items()
+                   if by_id[k]["status"] != "failed" or why not in (by_id[k]["problems"] or "")]
+    leaked = [k for k in bad if any(by_id[k][f["name"]] is not None for f in VISUAL_SCHEMA["fields"])]
+    too_big = [s for s in rec.sizes if not s or max(s) > max(media.IMAGE_SIDE, media.FRAME_SIDE)]
+    first_error = (rec.errors or summary["run"].get("errors") or [""])[0]
+    must = [
+        ("每一行输入恰好有一行结果", [r["id"] for r in results] == [r["id"] for r in rows], f"{len(results)} / {len(rows)}"),
+        ("模型接口接受了带图片的请求", not failed and not rec.errors,
+         f"{len(good) - len(failed)} / {len(good)} 条拿到了回答" + (f"；接口报错：{first_error}" if first_error else "")),
+        ("送给模型的画面都已缩小", bool(rec.sizes) and not too_big,
+         f"{len(rec.sizes)} 张，最大边 {max((max(s) for s in rec.sizes if s), default=0)} 像素"),
+        ("读不了的文件被标为失败并写明原因，且没有产生答案", not unexplained and not leaked, f"{len(bad) - len(unexplained)} / {len(bad)}"),
+    ]
+
+    def score(rows_, right):
+        ids = [k for k in rows_ if k in answered]
+        hits = [k for k in ids if right(by_id[k], good[k])]
+        miss = [k for k in ids if k not in hits]
+        return len(hits), len(ids), miss
+
+    quality = []
+    for name, pool, right, show in (
+            ("图片的主色认对了", {k: v for k, v in with_pics.items() if not rows_video(rows, k)},
+             lambda r, want: r["main_color"] == want["main_color"], "main_color"),
+            ("视频各帧的颜色和先后顺序认对了", {k: v for k, v in with_pics.items() if rows_video(rows, k)},
+             lambda r, want: colors_in(r["sequence"]) == colors_in(want["sequence"]), "sequence"),
+            ("画面张数数对了", with_pics, lambda r, want: r["pictures"] == want["pictures"], "pictures"),
+            ("配文里有没有提到优惠判断对了", good, lambda r, want: r["mentions_discount"] == want["mentions_discount"],
+             "mentions_discount")):
+        hits, n, miss = score(pool, right)
+        detail = f"{hits} / {n}"
+        if miss:
+            detail += "；不对的：" + "；".join(f"{k} 应为 {good[k][show]}，模型答 {by_id[k][show]}" for k in miss[:3])
+        quality.append((name, hits, n, detail))
+    return must, quality
+
+
+def rows_video(rows, rid):
+    return bool(next(r for r in rows if r["id"] == rid)["video"])
+
+
+def media_demo(out_dir="extract_media_demo", images=12, videos=6, workers=3, chaos=0.0, log=print, real=False,
+               llm=None):
+    """End to end on this machine: draw media, run it through real worker processes, check.
+    real=True: the model configured in the environment (DROIDHIVE_LLM, DROIDHIVE_MODEL, key)
+    answers instead of the stand-in, so this shows whether a real model accepts and reads
+    the pictures this framework sends. It costs a few tens of thousands of tokens."""
     from ..simcluster import SimCluster
     if not media.available():
-        log("这台机器没有 ffmpeg / ffprobe，图片和视频处理无法运行。Termux：pkg install ffmpeg")
+        log("这台机器没有 ffmpeg / ffprobe，图片和视频处理无法运行。"
+            "macOS：brew install ffmpeg（或 conda install -c conda-forge ffmpeg）；Termux：pkg install ffmpeg")
         return False, None
+    if real and llm is None:
+        from ..agent.llm import Sim, from_env
+        llm = from_env()
+        if llm is None or isinstance(llm, Sim):
+            log("没有配置真实模型：先在这个终端窗口里设置 DROIDHIVE_LLM、DROIDHIVE_MODEL 和对应的 key，再执行。")
+            return False, None
     folder = os.path.join(out_dir, "media")
     rows, expected = make_media(folder, images, videos)
-    oracle = PixelOracle()
+    oracle = Recorder(llm) if real else PixelOracle()
     t0 = time.time()
-    with SimCluster(workers, chaos, llm=oracle, slots=2, chaos_interval=0.5) as c:
+    # With a real model, an interface that turns the pictures down should show up at once,
+    # not after the one worker has been benched for failing several times in a row.
+    policy = {"quarantine_streak": 10 ** 6} if real else None
+    with SimCluster(1 if real else workers, 0.0 if real else chaos, llm=oracle, slots=2, chaos_interval=0.5,
+                    policy=policy) as c:
         c.hive.media_root = folder
         good = {k for k, v in expected.items() if isinstance(v, dict)}
-        for attempt in range(3):          # a batch the phones kept dropping is finished by running again
+        for attempt in range(1 if real else 3):   # a batch the phones kept dropping is finished by running again
             results, summary = run_extraction(c.client, rows, VISUAL_SCHEMA, out_dir, llm="proxy", chunk=4,
-                                              image_field="image", video_field="video", timeout=900,
+                                              image_field="image", video_field="video", timeout=1800,
                                               fresh=attempt == 0)
             if all(r["status"] == "ok" for r in results if r["id"] in good):
                 break
         kills = c.kills
-    log(f"{images} 张图片、{videos} 段视频 → {workers} 台模拟手机，用时 {time.time() - t0:.1f} 秒，杀工人 {kills} 次，"
-        f"模型收到 {len(oracle.sizes)} 张画面，共 {summary['run']['tokens']} token")
+    log(f"{images} 张图片、{videos} 段视频 → " + ("真实模型" if real else f"{workers} 台模拟手机") +
+        f"，用时 {time.time() - t0:.1f} 秒，" + ("" if real else f"杀工人 {kills} 次，") +
+        f"模型收到 {len(oracle.sizes)} 张画面，调用 {oracle.calls} 次，共 {summary['run']['tokens']} token")
     ok = True
+    if real:
+        must, quality = check_real(rows, expected, results, summary, oracle)
+        for name, passed, detail in must:
+            ok &= bool(passed)
+            log(f"  [{'通过' if passed else '失败'}] {name}：{detail}")
+        log("  模型答得怎么样（画面是纯色块，答案是确定的）：")
+        for name, hits, n, detail in quality:
+            log(f"    {name}：{detail}")
+        st = summary["status"]
+        if st.get("invalid"):
+            log(f"  另有 {st['invalid']} 条模型的答案不符合字段要求（修正一次后仍不合规），原因见 {out_dir}/results.csv 的 problems 列")
+        log(f"  逐条结果在 {out_dir}/results.csv")
+        return ok, summary
     for name, passed, detail in check(rows, expected, results, summary, oracle, undisturbed=not kills):
         ok &= bool(passed)
         log(f"  [{'通过' if passed else '失败'}] {name}：{detail}")

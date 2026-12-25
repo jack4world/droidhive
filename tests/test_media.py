@@ -453,6 +453,53 @@ class TestOnCluster(unittest.TestCase):
                              env=env, capture_output=True, text=True)
         self.assertIn("no such folder", bad.stderr)
 
+    def test_the_check_with_a_real_model_separates_plumbing_from_how_well_the_model_did(self):
+        class Sloppy(V.PixelOracle):                       # right answers, untidy form, and it miscounts
+            def complete(self, system, messages, **kw):
+                r = super().complete(system, messages, **kw)
+                d = json.loads(r["text"])
+                if d["sequence"]:
+                    d["sequence"] = " > ".join(c + "色" for c in d["sequence"].split(">"))
+                if d["pictures"] == 4:
+                    d["pictures"] = 5
+                return dict(r, text="好的，结果如下：\n```json\n" + json.dumps(d, ensure_ascii=False) + "\n```")
+
+        class Refuses:                                     # an interface that does not take pictures
+            def complete(self, system, messages, **kw):
+                if not isinstance(messages[0]["content"], str):
+                    raise RuntimeError("LLM HTTP 400: image blocks are not supported")
+                return {"text": '{"main_color": null, "sequence": null, "pictures": 0, "mentions_discount": true}',
+                        "tokens_in": 5, "tokens_out": 5}
+
+        said = []
+        ok, _ = V.media_demo(tempfile.mkdtemp(), real=True, llm=Sloppy(), log=said.append)
+        text = "\n".join(said)
+        self.assertTrue(ok, text)                          # the plumbing held
+        self.assertIn("视频各帧的颜色和先后顺序认对了：8 / 8", text)      # '红色 > 绿色' is still the right order
+        self.assertIn("画面张数数对了：15 / 21", text)                 # and the miscount is reported, not hidden
+        self.assertIn("应为 4，模型答 5", text)
+        said.clear()
+        ok, _ = V.media_demo(tempfile.mkdtemp(), real=True, llm=Refuses(), log=said.append)
+        text = "\n".join(said)
+        self.assertFalse(ok)
+        self.assertIn("[失败] 模型接口接受了带图片的请求", text)
+        self.assertIn("image blocks are not supported", text)
+        env = dict(os.environ)
+        try:                                               # no model configured in this terminal: say so
+            for k in ("DROIDHIVE_LLM", "DROIDHIVE_MODEL"):
+                os.environ.pop(k, None)
+            said.clear()
+            self.assertEqual(V.media_demo(tempfile.mkdtemp(), real=True, log=said.append), (False, None))
+            self.assertIn("没有配置真实模型", said[0])
+            os.environ["ANTHROPIC_API_KEY"] = os.environ["OPENAI_API_KEY"] = "secret"
+            with SimCluster(1) as c:                       # the pretend phones are not handed the key either
+                argv, worker_env = c._worker_cmd(0)
+            self.assertNotIn("ANTHROPIC_API_KEY", worker_env)
+            self.assertNotIn("OPENAI_API_KEY", worker_env)
+        finally:
+            os.environ.clear()
+            os.environ.update(env)
+
     def test_no_phone_can_do_it(self):
         env = dict(os.environ)
         os.environ["DROIDHIVE_NO_MEDIA"] = "1"                     # the simulated phones start without ffmpeg
