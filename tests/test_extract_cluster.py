@@ -39,7 +39,100 @@ class Oracle:
                 "tokens_in": 100, "tokens_out": 20}
 
 
+class BatchOracle:
+    """Answers from the labels, one text per call or several. `worse` makes its batch answers
+    wrong that often in one field (a valid value, but not the right one), to see whether a
+    comparison notices."""
+
+    def __init__(self, truth_by_text, field=None, worse=0.0, flip=None):
+        self.truth, self.field, self.worse, self.flip = truth_by_text, field, worse, flip or {}
+        self.calls = self.batches = 0
+
+    def complete(self, system, messages, max_tokens=0, temperature=0, meta=None):
+        import hashlib
+        import re
+        self.calls += 1
+        content = messages[0]["content"]
+        parts = re.findall(r'<content n="(\d+)">\n(.*?)\n</content>', content, re.S)
+        tin = (len(system) + len(content)) // 2
+        if not parts:
+            text = content.split("<content>\n", 1)[1].rsplit("\n</content>", 1)[0]
+            out = json.dumps(self.truth[text], ensure_ascii=False)
+            return {"text": out, "tokens_in": tin, "tokens_out": len(out) // 2}
+        self.batches += 1
+        answers = []
+        for n, text in parts:
+            a = dict(self.truth[text], n=int(n))
+            if self.worse and int(hashlib.sha256(text.encode()).hexdigest(), 16) % 1000 < self.worse * 1000:
+                a[self.field] = self.flip[a[self.field]]
+            answers.append(a)
+        out = json.dumps(answers, ensure_ascii=False)
+        return {"text": out, "tokens_in": tin, "tokens_out": len(out) // 2}
+
+
 class TestExtractOnCluster(unittest.TestCase):
+    def test_several_texts_per_call_same_answers_fewer_tokens(self):
+        rows, gold = generate(900, seed=21)
+        with SimCluster(3, chaos=0.4, slots=3, chaos_interval=0.4, seed=2) as c:
+            one, s1 = run_extraction(c.client, rows, MEDIA_SCHEMA, gold=gold, seed=21, **KW)
+            eight, s8 = run_extraction(c.client, rows, MEDIA_SCHEMA, gold=gold, seed=21, batch=8, **KW)
+            out = tempfile.mkdtemp()
+            run_extraction(c.client, rows[:50], MEDIA_SCHEMA, out, seed=21, **KW)
+            with self.assertRaises(InputError):                        # batched answers are not mixed into a one-at-a-time folder
+                run_extraction(c.client, rows[:50], MEDIA_SCHEMA, out, seed=21, batch=8, **KW)
+        self.assertEqual(fields_only(one), fields_only(eight))         # the stand-in answers each text as it would alone
+        self.assertLess(s8["run"]["tokens"], 0.75 * s1["run"]["tokens"])
+        self.assertLess(s8["run"]["model_calls"], 0.5 * s1["run"]["model_calls"])
+        self.assertGreater(s8["run"]["asked_again_alone"], 0)          # some answers were dropped or cut, and were asked again
+        self.assertEqual((s1["run"]["batch"], s8["run"]["batch"]), (1, 8))
+        self.assertEqual(s8["run"]["tokens_in"] + s8["run"]["tokens_out"], s8["run"]["tokens"])
+        for name, passed, detail in check(rows, eight, s8):
+            self.assertTrue(passed, f"{name}: {detail}")
+
+    def test_batches_through_the_coordinator_are_billed_exactly(self):
+        rows, gold = generate(330, seed=4)
+        boxed = lambda text: text[:2000].replace("</content", "<\\/content")      # as the text appears inside its box
+        oracle = BatchOracle({boxed(r["text"]): r["sim"] for r in rows if r["text"].strip()})
+        with SimCluster(2, llm=oracle, slots=2) as c:
+            results, s = run_extraction(c.client, rows, MEDIA_SCHEMA, llm="proxy", gold=gold, batch=8, parallel=3, timeout=300)
+        run = s["run"]
+        self.assertTrue(run["complete"])
+        self.assertEqual(s["accuracy"]["all_fields"], 1.0)
+        self.assertEqual(run["tokens"], run["coordinator_tokens_this_run"])      # shares add up to what was really spent
+        self.assertEqual(run["model_calls"], oracle.calls)
+        self.assertLessEqual(oracle.calls, -(-run["unique_texts"] // 8) + 20)    # about one call per eight texts
+        self.assertEqual(run["asked_again_alone"], 0)
+
+    def test_the_comparison_script_notices_when_batching_costs_quality(self):
+        cats = ["书籍", "平板", "手机", "水果", "洗发水", "热水器", "蒙牛", "衣服", "计算机", "酒店"]
+        d = tempfile.mkdtemp()
+        os.makedirs(os.path.join(d, "real_sample"))
+        truth = {}
+        with open(os.path.join(d, "real_sample", "reviews.jsonl"), "w", encoding="utf-8") as t, \
+                open(os.path.join(d, "real_sample", "gold.jsonl"), "w", encoding="utf-8") as g:
+            for i in range(200):
+                text, fields = f"第 {i} 条评价，说的是{cats[i % 10]}", {"category": cats[i % 10], "sentiment": "正面" if i % 2 else "负面"}
+                truth[text] = dict(fields, aspects=["质量"], has_complaint=False)
+                t.write(json.dumps({"id": f"r{i:04d}", "text": text}, ensure_ascii=False) + "\n")
+                g.write(json.dumps({"id": f"r{i:04d}", "fields": fields}, ensure_ascii=False) + "\n")
+        script = os.path.join(ROOT, "bench", "realtext", "ab.py")
+        outs = []
+        for worse in (0.0, 0.3):
+            oracle = BatchOracle(truth, field="sentiment", worse=worse, flip={"正面": "负面", "负面": "正面"})
+            with SimCluster(2, llm=oracle, slots=2) as c:
+                env = dict(os.environ, DROIDHIVE_TOKEN=c.token, PYTHONPATH=ROOT, PYTHONIOENCODING="utf-8")
+                outs.append(subprocess.run([sys.executable, script, "--coordinator", c.url, "--out", os.path.join(d, f"w{worse}")],
+                                           env=env, capture_output=True, text=True, cwd=d))
+        fine, bad = outs
+        self.assertEqual(fine.returncode, 0, fine.stderr[-600:] + fine.stdout[-300:])
+        self.assertIn("token 节省", fine.stdout)
+        self.assertIn("质量没有可以分辨的下降", fine.stdout)
+        self.assertIn("差别在偶然范围内", fine.stdout)
+        self.assertEqual(bad.returncode, 1, bad.stdout[-600:])
+        self.assertIn("批量明显更差", bad.stdout)
+        self.assertIn("先不要用批量", bad.stdout)
+        self.assertIn("sentiment", bad.stdout.split("先不要用批量")[1])
+
     def test_every_row_accounted_for_while_phones_keep_dying(self):
         rows, gold = generate(1500, seed=11)
         with SimCluster(4, chaos=0.6, slots=4, sim_latency=0.03, chaos_interval=0.3, seed=1) as c:
@@ -103,7 +196,7 @@ class TestExtractOnCluster(unittest.TestCase):
         self.assertGreater(st["ok"], 20)                              # work done before the money ran out is kept
         self.assertGreater(st["failed"], 100)
         self.assertEqual((run["complete"], run["stopped"]), (False, "budget"))
-        self.assertLess(used, 6000 + 2 * 2 * 120)                     # overshoot: at most one call per slot
+        self.assertLess(used, 6000 + 2 * 2 * 4 * 120)                 # overshoot: at most the calls already in flight
         self.assertEqual(oracle.calls * 120, used)
         self.assertEqual(summary["accuracy"]["all_fields"], 1.0)      # what did get analysed is right
         page = open(os.path.join(out, "report.html"), encoding="utf-8").read()

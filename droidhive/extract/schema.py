@@ -95,6 +95,57 @@ def user_message(text, max_chars=2000):
     return f"<content>\n{text}\n</content>"
 
 
+def batch_system_prompt(schema):
+    """Like system_prompt(), for a call that carries several numbered texts at once. The long
+    part of a call is this description of the fields; sharing it between texts is the saving."""
+    return (system_prompt(schema)
+            .replace("待分析的内容放在 <content> 标签里。", "下面有若干条待分析的内容，各自放在带编号的 <content n=\"编号\"> 标签里，彼此无关，逐条独立分析。")
+            .replace("只输出一个 JSON 对象，不要任何其他文字，字段如下：",
+                     "只输出一个 JSON 数组，不要任何其他文字：每条内容对应数组里的一个对象，按编号顺序排列，"
+                     "对象里先写 \"n\"（这条内容的编号），再写下面这些字段："))
+
+
+def batch_user_message(texts, max_chars=2000):
+    return "\n".join(f'<content n="{i}">\n' + (t or "")[:max_chars].replace("</content", "<\\/content") + "\n</content>"
+                     for i, t in enumerate(texts, 1))
+
+
+def parse_json_array(text):
+    """The answers in a batch reply, by number: {n: object}. Accepts an array of objects
+    (the "n" in each object wins over its position) or objects one after another."""
+    dec, text, found = json.JSONDecoder(), text or "", []
+    i = text.find("[")
+    while i != -1 and not found:
+        try:
+            arr, _ = dec.raw_decode(text[i:])
+            if isinstance(arr, list) and any(isinstance(x, dict) for x in arr):
+                found = [x for x in arr if isinstance(x, dict)]
+        except ValueError:
+            pass
+        i = text.find("[", i + 1)
+    if not found:                                  # no array: take loose objects in order
+        i = text.find("{")
+        while i != -1:
+            try:
+                obj, end = dec.raw_decode(text[i:])
+                if isinstance(obj, dict):
+                    found.append(obj)
+                    i = text.find("{", i + end)
+                    continue
+            except ValueError:
+                pass
+            i = text.find("{", i + 1)
+    out = {}
+    for pos, obj in enumerate(found, 1):
+        n = obj.get("n", pos)
+        try:
+            n = int(n)
+        except (TypeError, ValueError):
+            n = pos
+        out.setdefault(n, obj)
+    return out
+
+
 def parse_json_object(text):
     """The first JSON object in a reply, tolerating prose and code fences around it."""
     dec = json.JSONDecoder()

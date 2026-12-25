@@ -161,4 +161,29 @@ def sim_extract_reply(messages, meta):
     return good
 
 
-__all__ = ["generate", "stream", "write_jsonl", "sim_extract_reply", "PLANTED", "MEDIA_SCHEMA", "DEFAULT_NOISE"]
+def sim_extract_batch_reply(messages, meta):
+    """The stand-in answering several texts at once. Each text gets the answer it would get
+    alone (so batches cannot look better than they are), and a batch adds its own ways to
+    go wrong: an answer left out, or the whole array cut short."""
+    schema, noise = meta["schema"], dict(DEFAULT_NOISE, **(meta.get("noise") or {}))
+    texts = content_text(messages[0]["content"]).split("</content>")[:-1]
+    answers = []
+    for n, (truth, text) in enumerate(zip(meta["sims"], texts), 1):
+        one = dict(meta, sim=truth, mode="extract")
+        alone = sim_extract_reply([{"role": "user", "content": "<content>" + text.split(">", 1)[1] + "</content>"}], one)
+        key = text.split(">", 1)[1]
+        if _u(meta.get("seed", 0), key, "dropped") < noise.get("dropped", 0.03):
+            continue                                       # the model skipped this one
+        try:
+            start = alone.index("{")
+            obj = json.loads(alone[start:alone.rindex("}") + 1])
+        except ValueError:
+            obj = {"topic": alone}                         # a broken answer stays broken inside the batch
+        answers.append(dict({"n": n}, **obj))
+    out = json.dumps(answers, ensure_ascii=False)
+    if _u(meta.get("seed", 0), texts[0] if texts else "", "cut") < noise.get("cut", 0.02):
+        out = out[:len(out) * 2 // 3]                      # ran out of room: the tail of the array is lost
+    return out
+
+
+__all__ = ["generate", "stream", "write_jsonl", "sim_extract_reply", "sim_extract_batch_reply", "PLANTED", "MEDIA_SCHEMA", "DEFAULT_NOISE"]

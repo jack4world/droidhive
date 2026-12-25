@@ -42,8 +42,19 @@ def microbench(seconds=0.15):
     return round(n / (time.perf_counter() - t0) / 1e6, 3)
 
 
+def _ram_mb():
+    """Memory of this machine. /proc on Linux and Android; sysconf elsewhere (macOS)."""
+    total = _meminfo().get("MemTotal", 0)
+    if not total:
+        try:
+            total = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // (1024 * 1024)
+        except (ValueError, OSError, AttributeError):
+            total = 0
+    return total
+
+
 def probe_static():
-    mem = _meminfo()
+    mem = {"MemTotal": _ram_mb()}
     info = {"cores": os.cpu_count() or 1, "ram_mb": mem.get("MemTotal", 0),
             "arch": platform.machine(), "python": platform.python_version(),
             "perf": microbench(), "android": None, "model": platform.node()}

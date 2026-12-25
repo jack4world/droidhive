@@ -165,11 +165,11 @@ class Sim:
 
     def complete(self, system, messages, max_tokens=1024, temperature=0.0, meta=None):
         meta = meta or {}
-        if meta.get("mode") == "extract":      # structured extraction: see extract/synth.py
-            from ..extract.synth import sim_extract_reply
+        if meta.get("mode") in ("extract", "extract_batch"):      # structured extraction: see extract/synth.py
+            from ..extract.synth import sim_extract_batch_reply, sim_extract_reply
             if self.latency:
                 time.sleep(self.latency)
-            text = sim_extract_reply(messages, meta)
+            text = (sim_extract_batch_reply if meta["mode"] == "extract_batch" else sim_extract_reply)(messages, meta)
             tin = (len(system) + sum(content_chars(m["content"]) for m in messages)) // 3
             for m in messages:                 # pictures are priced by size, as real models do
                 tin += sum(visual_tokens(*(jpeg_size(j) or (0, 0))) for j in content_images(m["content"]))

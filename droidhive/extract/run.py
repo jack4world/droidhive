@@ -25,6 +25,7 @@ import random
 import shutil
 import sqlite3
 import tempfile
+import time
 import unicodedata
 
 from ..protocol import HiveError
@@ -193,11 +194,15 @@ def run_stream(client, source, schema, out_dir=None, llm="proxy", chunk=None, bu
                sample=None, seed=0, gold=None, metrics=None, time_field=None, id_field="id",
                text_field="text", max_chars=2000, sim_noise=None, timeout=None, progress=None,
                window=400, fresh=False, collect=False, forget=True, image_field=None, video_field=None,
-               frames=4):
+               frames=4, batch=1, parallel=None):
     """`source` is a function returning a fresh iterator over the input rows."""
     validate_schema(schema)
     # texts go 20 to a task; a picture or a video is much more work, so those go 5 to a task
     chunk = int(chunk or (5 if image_field or video_field else 20))
+    batch = max(1, min(int(batch or 1), 50))         # texts per model call
+    # model calls in flight per task: waiting for a model costs the phone nothing
+    parallel = max(1, min(int(parallel or (1 if llm == "sim" else 4)), 16))
+    chunk = max(chunk, batch * parallel) if batch > 1 else chunk
     tmp = None
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
@@ -213,7 +218,7 @@ def run_stream(client, source, schema, out_dir=None, llm="proxy", chunk=None, bu
     try:
         return _run(W, client, source, schema, out_dir, llm, chunk, budget_tokens, sample, seed, gold, metrics,
                     time_field, id_field, text_field, max_chars, sim_noise, timeout, progress, window, collect,
-                    forget, image_field, video_field, frames)
+                    forget, image_field, video_field, frames, batch, parallel)
     finally:
         W.db.close()
         if tmp:
@@ -222,9 +227,12 @@ def run_stream(client, source, schema, out_dir=None, llm="proxy", chunk=None, bu
 
 def _run(W, client, source, schema, out_dir, llm, chunk, budget_tokens, sample, seed, gold, metrics,
          time_field, id_field, text_field, max_chars, sim_noise, timeout, progress, window, collect,
-         forget, image_field, video_field, frames):
-    finger = hashlib.sha256(json.dumps([schema, llm, max_chars, id_field, text_field, image_field,
-                                        video_field, frames], sort_keys=True).encode()).hexdigest()[:16]
+         forget, image_field, video_field, frames, per_call, parallel):
+    started = time.time()
+    settings = [schema, llm, max_chars, id_field, text_field, image_field, video_field, frames]
+    if per_call > 1:                  # answers given in batches are a different experiment from answers given singly
+        settings.append({"batch": per_call})
+    finger = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()[:16]
     if W.meta("fingerprint") not in (None, finger):
         raise InputError("this output folder holds a run with a different schema or settings; "
                          "use another --out, or --fresh to start over")
@@ -317,6 +325,7 @@ def _run(W, client, source, schema, out_dir, llm, chunk, budget_tokens, sample, 
                 db.execute("UPDATE texts SET result=?, error=NULL WHERE tkey=?",
                            (json.dumps(res, ensure_ascii=False), k))
                 spent += res["tokens"]
+        spent = round(spent)
         db.execute("DELETE FROM meta WHERE k='open_job'")
         db.execute("COMMIT")
         coordinator_tokens += job["tokens_in"] + job["tokens_out"]
@@ -348,7 +357,8 @@ def _run(W, client, source, schema, out_dir, llm, chunk, budget_tokens, sample, 
             items = [dict(json.loads(p), id=k) for k, p in batch[i:i + chunk]]
             tasks.append({"key": f"x{i // chunk}", "kind": "extract", "max_attempts": 4, "requires": requires,
                           "payload": {"schema": schema, "items": items, "llm": llm, "seed": seed,
-                                      "max_chars": max_chars, "sim_noise": sim_noise, "frames": frames}})
+                                      "max_chars": max_chars, "sim_noise": sim_noise, "frames": frames,
+                                      "batch": per_call, "parallel": parallel}})
         meta = {"budget_tokens": budget_tokens - coordinator_tokens} if budget_tokens else {}
         last_job = client.submit("extract", tasks, meta)
         db.execute("BEGIN")
@@ -362,11 +372,15 @@ def _run(W, client, source, schema, out_dir, llm, chunk, budget_tokens, sample, 
     agg = Aggregator(schema, metrics, time_field, text_field, id_field, gold)
     writer, results = None, []
     names = [f["name"] for f in schema["fields"]]
-    tokens = calls = 0
+    tokens = calls = tokens_in = tokens_out = alone = 0
     for (raw,) in db.execute("SELECT result FROM texts WHERE sampled=1 AND result IS NOT NULL"):
         res = json.loads(raw)
         tokens += res["tokens"]
         calls += res["calls"]
+        tokens_in += res.get("tokens_in", 0)
+        tokens_out += res.get("tokens_out", 0)
+        alone += bool(res.get("alone"))
+    tokens, calls, tokens_in, tokens_out = round(tokens), round(calls), round(tokens_in), round(tokens_out)
     for r in source():
         rid = str(r[id_field]).strip()
         tkey, rep, raw, sampled, error = db.execute(
@@ -403,6 +417,8 @@ def _run(W, client, source, schema, out_dir, llm, chunk, budget_tokens, sample, 
            "stopped": stopped, "model_calls": calls, "tokens": tokens, "tokens_this_run": spent,
            "coordinator_tokens_this_run": coordinator_tokens,
            "tokens_per_text": round(tokens / analysed, 1) if analysed else None,
+           "tokens_in": tokens_in, "tokens_out": tokens_out, "batch": per_call, "parallel": parallel,
+           "asked_again_alone": alone, "seconds": round(time.time() - started, 1),
            "budget_tokens": budget_tokens, "sample": sample, "errors": errors}
     if sample and analysed:               # what the whole set would cost at this rate
         run["projected_tokens_full_run"] = int(run["tokens_per_text"] * unique_total)

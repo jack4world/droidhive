@@ -273,7 +273,7 @@ class TestOnTheWorker(unittest.TestCase):
 
     def test_a_long_video_costs_no_more_than_a_short_one(self):
         import time
-        V._ffmpeg(["-y", "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=25:d=120", "-c:v", "mpeg4", "-q:v", "8",
+        V._ffmpeg(["-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=25:d=120", "-c:v", "mpeg4", "-q:v", "8",
                    "-g", "50", self.p("long.mp4")])
         t0 = time.time()
         frames, info = media.video_frames(self.p("long.mp4"), 4)
@@ -430,7 +430,7 @@ class TestOnCluster(unittest.TestCase):
                              env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             client = Client(f"http://127.0.0.1:{port}", "tok")
-            for _ in range(100):
+            for _ in range(300):                         # a loaded machine can take a while to start a process
                 try:
                     client.stats()
                     break

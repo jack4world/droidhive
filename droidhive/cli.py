@@ -163,6 +163,7 @@ def cmd_extract(a):
             chunk=a.chunk, budget_tokens=a.budget, sample=a.sample, gold=gold, metrics=metrics,
             time_field=a.time_field, id_field=a.id_field, text_field=a.text_field, fresh=a.fresh,
             image_field=a.image_field, video_field=a.video_field, frames=a.frames,
+            batch=a.batch, parallel=a.parallel,
             progress=lambda j: print("  ", j["counts"], file=sys.stderr))
     except X.InputError as e:
         sys.exit(str(e))
@@ -171,6 +172,14 @@ def cmd_extract(a):
         print(f"resumed: {run['resumed_texts']} texts were already analysed by an earlier run in {a.out}/")
     print(f"{summary['rows']} rows: {summary['status']}; {run['tokens']} tokens "
           f"({run['tokens_per_text']} per text, {run['duplicates']} duplicates not re-analysed)")
+    if run["tokens_in"] or run["tokens_out"]:
+        line = f"tokens in {run['tokens_in']:,}, out {run['tokens_out']:,}; {run['model_calls']:,} model calls"
+        if run["batch"] > 1:
+            line += f" ({run['batch']} texts per call; {run['asked_again_alone']} texts had to be asked again alone)"
+        if a.price_in is not None and a.price_out is not None:
+            line += f"; cost {(run['tokens_in'] * a.price_in + run['tokens_out'] * a.price_out) / 1e6:,.4f} at the prices you gave"
+        print(line)
+    print(f"this run took {run['seconds']} s")
     if run.get("projected_tokens_full_run"):
         print(f"a full run would take about {run['projected_tokens_full_run']} tokens at this rate")
     for line in summary["findings"]:
@@ -474,14 +483,18 @@ def main(argv=None):
     s.add_argument("--metrics", help="numeric columns to compare, e.g. likes,comments (default: auto-detect)")
     s.add_argument("--time-field", help="timestamp column, for the hour-of-day view")
     s.add_argument("--chunk", type=int, help="items per task (default 20; 5 when there are pictures or video)")
+    s.add_argument("--batch", type=int, default=1,
+                   help="texts per model call (default 1). More than 1 shares the field description between "
+                        "texts and saves most of the tokens of short texts; compare the quality before relying on it")
+    s.add_argument("--parallel", type=int, help="model calls in flight per task (default 4)")
     s.add_argument("--budget", type=int, help="stop when the job has used this many tokens")
     s.add_argument("--sample", type=int, help="analyse a random sample first, and project the full cost; "
                                               "label-sheet: how many rows to put in the sheet (default 200)")
     s.add_argument("--fresh", action="store_true", help="ignore what an earlier run in --out already analysed")
     s.add_argument("--gold", help="hand labels to measure agreement against: a filled-in label sheet (CSV) "
                                   "or JSONL rows {id, fields}")
-    s.add_argument("--price-in", type=float, help="estimate: price per million input tokens")
-    s.add_argument("--price-out", type=float, help="estimate: price per million output tokens")
+    s.add_argument("--price-in", type=float, help="price per million input tokens (estimate, and the cost line of run)")
+    s.add_argument("--price-out", type=float, help="price per million output tokens")
     s.add_argument("--llm", default="proxy", choices=["proxy", "local", "sim"])
     s.add_argument("--items", type=int, default=3000, help="demo: how many made-up posts")
     s.add_argument("--chaos", type=float, default=0.4, help="demo: how often a phone is killed")
