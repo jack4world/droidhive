@@ -437,7 +437,7 @@ class Script:
             target = screen.find(entry.pop("find"))
             if target is None:
                 self.waited += 1
-                if self.waited > 3:
+                if self.waited > int(entry.get("tries", 3)):
                     return {"action": "give_up", "reason": f"界面上找不到要操作的元素；看到的是：{screen.text()[:300]}"}
                 return {"action": "swipe", "direction": "up"} if entry.get("scroll") else {"action": "wait", "seconds": 1}
             entry["index"] = target.index

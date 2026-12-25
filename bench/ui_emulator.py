@@ -18,11 +18,11 @@ serial = sys.argv[1] if len(sys.argv) > 1 else (found[0] if found else None)
 if not serial:
     sys.exit("adb sees no device")
 SETTINGS = "com.android.settings"
-script = [{"expect": "Network", "tries": 10},
-          {"action": "tap", "find": "Battery", "scroll": True},
-          {"expect": "Saver", "tries": 10},
+# Texts that are there on Android 11 and on Android 14 alike; the list may open already scrolled.
+script = [{"action": "tap", "find": "Battery", "scroll": True, "tries": 8},
+          {"expect": "usage", "tries": 10},              # the battery page
           {"action": "back"},
-          {"expect": "Network", "tries": 10}]
+          {"expect": "notifications", "tries": 10}]      # the list of settings again
 with SimCluster(1, worker_args={0: ["--allow-ui", "--adb-serial", serial]}) as c:
     caps = [w["info"]["caps"] for w in c.client.workers()]
     job = c.client.wait(c.client.ui("open Settings, look at the Battery page, come back", [SETTINGS], start=SETTINGS,
@@ -33,6 +33,6 @@ for s in out["steps"]:
     print(f"  {s['n']:>2}. [{s['app']}] {s['note']}")
 print("status:", out["status"])
 print("on the screen at the end:", str(out["result"])[:300].replace("\n", " / "))
-ok = out["status"] == "done" and "Network" in str(out["result"])
+ok = out["status"] == "done" and "notifications" in str(out["result"]).casefold()
 print("RESULT:", "a ui task ran on this Android system through the cluster" if ok else "FAILED")
 sys.exit(0 if ok else 1)
