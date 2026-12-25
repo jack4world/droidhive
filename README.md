@@ -48,6 +48,17 @@ python -m unittest discover -s tests -t .     # 154 个测试（图片视频那�
 python -m droidhive sim                       # 6 台“假手机” + 随机 SIGKILL
 ```
 
+**在哪个目录执行。** 本文档里所有 `python -m droidhive ...` 命令都要在仓库目录里执行，也就是先 `cd droidhive`；在别的目录执行会报 `No module named droidhive`。数据文件不在仓库目录里时，`--input` 后面写它的完整路径。
+
+想在任意目录都能用，在仓库目录里装一次，之后用 `droidhive ...` 代替 `python -m droidhive ...`：
+
+```bash
+cd droidhive
+pip install .                 # 之后在任何目录都可以：droidhive extract demo
+# 系统不允许直接 pip 安装时，装进一个独立环境：
+python -m venv ~/dh-venv && ~/dh-venv/bin/pip install . && ~/dh-venv/bin/droidhive doctor
+```
+
 `sim` 会在本机起真实的协调器和工人进程，一边随机杀工人一边跑两个任务，并核对结果是否完全正确：
 
 ```
@@ -236,6 +247,7 @@ def thumbnail(ctx, payload):
 把一大批内容（帖子文案、评论、标题，也可以带图片或视频）交给集群，每条抽出结构化字段，再汇总成报表。适合媒体运营数据的批量打标和分析。
 
 ```bash
+cd droidhive                                                # 下面的命令都在仓库目录里执行
 # 没有数据也没有 key：合成数据 + 模拟模型，在模拟集群上端到端自检
 python -m droidhive extract demo --items 3000 --out extract_demo
 
@@ -269,11 +281,12 @@ python -m droidhive extract demo --media          # 不用 key：自检图片和
 **接上真实模型前后要做的两件事。**
 
 ```bash
+cd droidhive                                                # 在仓库目录里执行
 # 1. 不用 key，先估个量级（按字数估，范围很宽；给了单价就顺便算钱）
-python -m droidhive extract estimate --input posts.csv --price-in 2 --price-out 8
+python -m droidhive extract estimate --input /path/to/posts.csv --price-in 2 --price-out 8
 
 # 2. 量一下模型在你的数据上到底准不准
-python -m droidhive extract label-sheet --input posts.csv --sample 200 --out labels.csv
+python -m droidhive extract label-sheet --input /path/to/posts.csv --sample 200 --out labels.csv
 #    用 Excel 打开 labels.csv，把后面几列空格填上（labels.guide.txt 写着每列能填什么），不要参考模型的输出
 python -m droidhive extract run --input labels.csv --gold labels.csv --out check
 ```

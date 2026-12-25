@@ -1,0 +1,2 @@
+[console_scripts]
+droidhive = droidhive.cli:main
