@@ -19,6 +19,7 @@ from . import __version__
 from .agent.llm import OpenAICompat, Proxy, Sim
 from .agent.loop import Cancelled
 from .device import HealthProbe, probe_static
+from . import extract  # noqa: F401  (registers the `extract` task kind)
 from .executors import REGISTRY, Fatal, Yield
 from .protocol import HiveError, Http
 

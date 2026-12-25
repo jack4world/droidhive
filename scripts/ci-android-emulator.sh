@@ -44,10 +44,13 @@ echo "== what DroidHive sees on real Android"
 termux "cd ~/dh && python -m droidhive doctor"
 
 echo "== tests"
-termux "cd ~/dh && python -m unittest tests.test_hive tests.test_agent tests.test_evolve tests.test_android"
+termux "cd ~/dh && python -m unittest tests.test_hive tests.test_agent tests.test_evolve tests.test_android tests.test_extract tests.test_llm"
 
 echo "== a small cluster on the phone itself, with workers being killed"
 termux "cd ~/dh && python -m droidhive sim --workers 3 --size 300000 --chunks 12 --subtasks 6"
+
+echo "== the extraction pipeline on the phone itself"
+termux "cd ~/dh && python -m droidhive extract demo --items 600 --out ~/extract_demo"
 
 # ---- Battery and temperature need the Termux:API app, and Termux:API only answers in the
 # ---- app's own context, so this part is typed into the real terminal.

@@ -14,6 +14,16 @@ class Client:
     def job(self, job_id, results=True):
         return self.http.post("/job", {"job_id": job_id, "results": results})
 
+    def iter_outputs(self, job_id, page=200):
+        """Yield {key, state, result, error} for every finished output task, paged."""
+        after = 0
+        while True:
+            r = self.http.post("/outputs", {"job_id": job_id, "after": after, "limit": page})
+            yield from r["rows"]
+            if not r["rows"]:
+                return
+            after = r["next"]
+
     def cancel(self, job_id):
         return self.http.post("/cancel", {"job_id": job_id})
 

@@ -93,6 +93,44 @@ def cmd_status(a):
         print(f"  {j['id']} {j['state']:<8} {j['name']:<20} {json.dumps(j['counts'])}")
 
 
+def cmd_extract(a):
+    from . import extract as X
+    from .extract.schema import MEDIA_SCHEMA
+    if a.action == "schema":
+        _print(MEDIA_SCHEMA)
+        return
+    if a.action == "demo":
+        from .extract.demo import demo
+        ok, _ = demo(a.items, a.out, android=a.android, chaos=a.chaos)
+        print("RESULT:", "all checks passed" if ok else "CHECK FAILED")
+        sys.exit(0 if ok else 1)
+    if not a.input:
+        sys.exit("extract run needs --input rows.jsonl (or .csv)")
+    schema = X.load_schema(a.schema) if a.schema else MEDIA_SCHEMA
+    try:
+        rows = X.read_rows(a.input, a.id_field, a.text_field)
+    except X.InputError as e:
+        sys.exit(str(e))
+    gold = [json.loads(line) for line in open(a.gold, encoding="utf-8") if line.strip()] if a.gold else None
+    metrics = [m for m in a.metrics.split(",") if m] if a.metrics else None
+    results, summary = X.run_extraction(
+        _client(a), rows, schema, a.out, llm=a.llm, chunk=a.chunk, budget_tokens=a.budget, sample=a.sample,
+        gold=gold, metrics=metrics, time_field=a.time_field, id_field=a.id_field, text_field=a.text_field,
+        progress=lambda j: print("  ", j["counts"], file=sys.stderr))
+    run = summary["run"]
+    print(f"{summary['rows']} rows: {summary['status']}; {run['tokens']} tokens "
+          f"({run['tokens_per_text']} per text, {run['duplicates']} duplicates not re-analysed)")
+    if run.get("projected_tokens_full_run"):
+        print(f"a full run would take about {run['projected_tokens_full_run']} tokens at this rate")
+    for line in summary["findings"]:
+        print(" -", line)
+    print(f"written to {a.out}/: results.csv, results.jsonl, summary.json, report.html")
+    if not run["complete"]:
+        print("NOT COMPLETE:", "the token budget ran out" if run["stopped"] == "budget" else "some batches failed",
+              f"({summary['status'].get('failed', 0)} rows have no result)")
+    sys.exit(0 if run["complete"] else 2)
+
+
 def cmd_doctor(a):
     """First thing to run on a phone: what can DroidHive see and use here?"""
     import shutil
@@ -289,6 +327,26 @@ def main(argv=None):
     s = sub.add_parser("status", help="phones and recent jobs")
     common(s)
     s.set_defaults(fn=cmd_status)
+
+    s = sub.add_parser("extract", help="pull structured fields out of many texts, then report on them")
+    s.add_argument("action", choices=["run", "demo", "schema"])
+    common(s)
+    s.add_argument("--input", help="rows to analyse: JSONL or CSV")
+    s.add_argument("--schema", help="schema JSON (default: the built-in media-post schema; see `extract schema`)")
+    s.add_argument("--out", default="extract_out")
+    s.add_argument("--id-field", default="id")
+    s.add_argument("--text-field", default="text")
+    s.add_argument("--metrics", help="numeric columns to compare, e.g. likes,comments (default: auto-detect)")
+    s.add_argument("--time-field", help="timestamp column, for the hour-of-day view")
+    s.add_argument("--chunk", type=int, default=20, help="texts per task")
+    s.add_argument("--budget", type=int, help="stop when the job has used this many tokens")
+    s.add_argument("--sample", type=int, help="analyse a random sample first, and project the full cost")
+    s.add_argument("--gold", help="hand-labelled rows {id, fields} (JSONL) to measure agreement against")
+    s.add_argument("--llm", default="proxy", choices=["proxy", "local", "sim"])
+    s.add_argument("--items", type=int, default=3000, help="demo: how many made-up posts")
+    s.add_argument("--chaos", type=float, default=0.4, help="demo: how often a phone is killed")
+    s.add_argument("--android", action="store_true", help="demo: use the Android fault model")
+    s.set_defaults(fn=cmd_extract)
 
     s = sub.add_parser("doctor", help="run on a phone: what DroidHive can see and use there")
     s.add_argument("--coordinator", help="also check that the coordinator can be reached")

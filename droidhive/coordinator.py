@@ -28,6 +28,7 @@ def _routes(h: Hive):
                                                      b.get("meta"))},
         "/job": lambda b: (h.wait_job(b["job_id"], b["wait"], b.get("results", True))
                            if b.get("wait") else h.job(b["job_id"], b.get("results", True))),
+        "/outputs": lambda b: h.outputs(b["job_id"], b.get("after", 0), b.get("limit", 200)),
         "/jobs": lambda b: {"jobs": h.jobs(b.get("limit", 50))},
         "/cancel": lambda b: h.cancel_job(b["job_id"]) or {"ok": True},
         "/workers": lambda b: {"workers": h.workers()},

@@ -241,6 +241,18 @@ class Hive:
                     "SELECT key,error FROM tasks WHERE job_id=? AND state='failed'", (job_id,))]
             return out
 
+    def outputs(self, job_id, after=0, limit=200):
+        """Finished output tasks of a job, a page at a time, so that a job with
+        100,000 results never has to travel (or sit in memory) as one reply."""
+        with self.lock:
+            rows = self._q(
+                "SELECT rowid, key, state, result, error FROM tasks WHERE job_id=? AND is_output=1 "
+                "AND rowid>? AND state IN ('done','failed','cancelled') ORDER BY rowid LIMIT ?",
+                (job_id, int(after), max(1, min(int(limit), 1000))))
+        return {"rows": [{"key": r["key"], "state": r["state"], "result": _l(r["result"]),
+                          "error": r["error"]} for r in rows],
+                "next": rows[-1]["rowid"] if rows else None}
+
     def jobs(self, limit=50):
         with self.lock:
             ids = [r["id"] for r in self._q(

@@ -17,6 +17,9 @@ import urllib.request
 from .loop import SELF_CHECK
 
 
+RETRY_BASE = 2.0   # seconds; doubled on every retry of a rate-limited or failed call
+
+
 def _post_json(url, headers, body, timeout=180, tries=4):
     data = json.dumps(body).encode()
     for attempt in range(tries):
@@ -27,12 +30,12 @@ def _post_json(url, headers, body, timeout=180, tries=4):
                 return json.loads(r.read())
         except urllib.error.HTTPError as e:
             if e.code in (429, 500, 502, 503, 529) and attempt < tries - 1:
-                time.sleep(2 ** attempt * 2)
+                time.sleep(2 ** attempt * RETRY_BASE)
                 continue
             raise RuntimeError(f"LLM HTTP {e.code}: {e.read()[:300]!r}")
         except (urllib.error.URLError, OSError) as e:
             if attempt < tries - 1:
-                time.sleep(2 ** attempt * 2)
+                time.sleep(2 ** attempt * RETRY_BASE)
                 continue
             raise RuntimeError(f"LLM network error: {e}")
 
@@ -144,6 +147,13 @@ class Sim:
 
     def complete(self, system, messages, max_tokens=1024, temperature=0.0, meta=None):
         meta = meta or {}
+        if meta.get("mode") == "extract":      # structured extraction: see extract/synth.py
+            from ..extract.synth import sim_extract_reply
+            if self.latency:
+                time.sleep(self.latency)
+            text = sim_extract_reply(messages, meta)
+            tin = (len(system) + sum(len(m["content"]) for m in messages)) // 3
+            return {"text": text, "tokens_in": tin, "tokens_out": len(text) // 3 + 1}
         if not meta.get("sim"):  # e.g. reached through the coordinator proxy: no script to play
             return {"text": json.dumps({"final": "[sim] no script for this task; use a real model"}),
                     "tokens_in": 1, "tokens_out": 1}

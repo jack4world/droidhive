@@ -22,6 +22,11 @@ jobs:
       - run: python -m unittest discover -s tests -t .
       - run: python -m droidhive sim
       - run: python bench/android_sim.py --scale 2
+      - run: python -m droidhive extract demo --items 3000 --android --out extract_demo
+      - uses: actions/upload-artifact@v4
+        with:
+          name: extract-demo-report-py${{ matrix.python }}
+          path: extract_demo/report.html
 
   termux:
     runs-on: ubuntu-latest
@@ -34,8 +39,9 @@ jobs:
             apt update && apt install -yq python
             cp -r /work "$HOME/droidhive" && cd "$HOME/droidhive"
             python -m droidhive doctor
-            python -m unittest tests.test_hive tests.test_agent tests.test_evolve tests.test_android
+            python -m unittest tests.test_hive tests.test_agent tests.test_evolve tests.test_android tests.test_extract tests.test_llm
             python -m droidhive sim --workers 3 --size 300000 --chunks 12 --subtasks 6
+            python -m droidhive extract demo --items 800 --out "$HOME/extract_demo"
           '
 
   android:
