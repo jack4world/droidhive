@@ -91,6 +91,21 @@ class Client:
         return self.submit(name, [{"key": "root", "kind": "agent", "payload": payload,
                                    "output": True, "requires": {"no_spec": True}}], meta)
 
+    def ui(self, goal, apps, start=None, llm="proxy", max_steps=25, script=None, phone=None, gap=1.0,
+           budget_tokens=None, name="ui"):
+        """Have one phone operate its own screen towards `goal`, inside `apps` only (see ui.py).
+        phone: run on the worker with this name. It is never run twice: if the phone goes away
+        part-way, the task fails instead of starting again somewhere else."""
+        payload = {"goal": goal, "apps": list(apps), "start": start, "llm": llm, "max_steps": max_steps, "gap": gap}
+        if script:
+            payload["script"] = script
+        requires = {"caps": ["ui"], "no_spec": True, "once": True}
+        if phone:
+            requires["name"] = phone
+        return self.submit(name, [{"key": "ui", "kind": "ui", "payload": payload, "output": True,
+                                   "max_attempts": 1, "requires": requires}],
+                           {"budget_tokens": budget_tokens} if budget_tokens else {})
+
     def agents(self, prompts, harness=None, llm="proxy", budget_tokens=None, name="agents"):
         """Many independent agents in parallel, one per prompt."""
         tasks = [{"key": f"a{i}", "kind": "agent", "requires": {"no_spec": True},

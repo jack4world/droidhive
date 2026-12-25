@@ -95,6 +95,8 @@ def fits(req, info, health):
         return False
     if not set(req.get("tags", [])) <= set(info.get("tags", [])):
         return False
+    if req.get("name") and req["name"] != info.get("name"):      # this phone and no other
+        return False
     if not set(req.get("caps", [])) <= set(info.get("caps", [])):
         return False
     bat = (health or {}).get("battery")
@@ -674,7 +676,13 @@ class Hive:
                 continue
             losses = t["losses"] + 1
             self._event("lease_lost", task=t["id"], worker=l["worker_id"])
-            if losses > self.policy["max_losses"]:
+            if _l(t["requires"], {}).get("once"):
+                # Work that changes things outside (tapping through an app on a phone) is not
+                # started again by itself: part of it may already have happened.
+                self._fail(t, t["attempts"], "the phone went away in the middle of this task; it is not "
+                           "repeated automatically, because part of it may already have been done", now)
+                self._check_job(t["job_id"])
+            elif losses > self.policy["max_losses"]:
                 self._fail(t, t["attempts"], "lost by too many workers", now)
                 self._check_job(t["job_id"])
             else:  # the checkpoint stays, so the next phone resumes mid-way

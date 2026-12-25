@@ -58,7 +58,8 @@ class Worker:
     def __init__(self, url, token, name=None, slots=None, caps=(), tags=(),
                  state_dir="~/.droidhive", plugins=None, max_temp=43.0, min_battery=15,
                  handicap=1.0, local_llm=None, sim_latency=0.0, log=print,
-                 net_timeout=30.0, health_cache=20.0):
+                 net_timeout=30.0, health_cache=20.0, adb_serial=None):
+        self.adb_serial, self.ui_lock = adb_serial, threading.Lock()
         self.http = Http(url, token, timeout=net_timeout)
         self.net_timeout = net_timeout
         if media.available() and "media" not in caps:

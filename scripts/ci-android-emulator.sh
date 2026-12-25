@@ -23,6 +23,17 @@ print(next((a['browser_download_url'] for a in json.load(sys.stdin)['assets'] if
   return 1
 }
 
+# ---- Operating the screen, driven through adb from this machine (the way a phone plugged
+# ---- into a computer is driven): Android's own Settings app, no model involved.
+echo "== operating the screen: read Settings, tap an entry, come back; then the same as a cluster task"
+adb shell settings put system screen_off_timeout 1800000
+ui_check() { python3 -m droidhive ui check --app com.android.settings --tap Battery; }
+ui_check || { sleep 10; adb shell input keyevent 3; ui_check; } || {
+  adb exec-out screencap -p > /tmp/termux-screen.png || true
+  echo "FAILED: the screen could not be operated; what the agent saw:"; python3 -m droidhive ui screen || true; exit 1; }
+python3 bench/ui_emulator.py || { adb exec-out screencap -p > /tmp/termux-screen.png || true; exit 1; }
+adb shell input keyevent 3
+
 # The GitHub release of Termux is a debug build, which is what lets `run-as` enter it.
 curl -fsSL -o /tmp/termux.apk "$(latest_apk termux/termux-app github-debug_x86_64.apk)"
 adb install -g /tmp/termux.apk
@@ -59,7 +70,7 @@ echo "== what DroidHive sees on real Android"
 termux "cd ~/dh && python -m droidhive doctor"
 
 echo "== tests"
-termux "cd ~/dh && python -m unittest tests.test_hive tests.test_agent tests.test_evolve tests.test_android tests.test_extract tests.test_llm"
+termux "cd ~/dh && python -m unittest tests.test_hive tests.test_agent tests.test_evolve tests.test_android tests.test_extract tests.test_llm tests.test_ui"
 
 echo "== a small cluster on the phone itself, with workers being killed"
 termux "cd ~/dh && python -m droidhive sim --workers 3 --size 300000 --chunks 12 --subtasks 6"

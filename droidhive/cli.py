@@ -43,11 +43,18 @@ def cmd_worker(a):
     caps = [c for c, on in (("code", a.allow_code), ("shell", a.allow_shell), ("net", a.allow_net)) if on]
     if not a.coordinator:
         sys.exit("--coordinator http://<ip>:8787 is required")
+    if a.allow_ui:
+        from . import ui
+        found = ui.devices()
+        if a.adb_serial and a.adb_serial not in found or not a.adb_serial and len(found) != 1:
+            sys.exit(f"--allow-ui: adb must reach exactly the phone this worker operates. adb sees: {found or 'no device'}. "
+                     "Name it with --adb-serial; on the phone itself connect first (adb connect 127.0.0.1:5555).")
+        caps.append("ui")
     w = Worker(a.coordinator, _token(a), name=a.name, slots=a.slots, caps=caps,
                tags=a.tag or [], state_dir=a.state_dir, plugins=a.plugins, max_temp=a.max_temp,
                min_battery=a.min_battery, handicap=a.handicap, local_llm=a.local_llm,
                sim_latency=a.sim_latency, log=None if a.quiet else print,
-               net_timeout=a.net_timeout, health_cache=a.health_cache)
+               net_timeout=a.net_timeout, health_cache=a.health_cache, adb_serial=a.adb_serial)
     try:
         w.run()
     except KeyboardInterrupt:
@@ -196,6 +203,44 @@ def cmd_extract(a):
     sys.exit(0 if run["complete"] else 2)
 
 
+def cmd_ui(a):
+    from . import ui
+    if a.action in ("screen", "check"):
+        found = ui.devices()
+        if not found:
+            sys.exit("adb 看不到任何手机。接上 USB 并允许调试，或在手机的 Termux 里先 adb connect 127.0.0.1:5555。")
+        if not a.serial and len(found) > 1:
+            sys.exit(f"adb 看到了多台手机 {found}，用 --serial 指定一台。")
+        phone = ui.Adb(a.serial)
+        try:
+            if a.action == "screen":
+                print(phone.screen().describe())
+                return
+            print(f"检查能否操作这台手机（打开 {a.app}，点“{a.tap}”，再返回；不涉及模型）")
+            ok = ui.self_check(phone, a.app, a.tap)
+        except (ui.UiError, ui.Refused) as e:
+            sys.exit(f"操作失败：{e}")
+        print("RESULT:", "this phone can be operated, and the limits hold" if ok else "CHECK FAILED")
+        sys.exit(0 if ok else 1)
+    if not a.goal or not a.apps:
+        sys.exit('ui run needs a goal and --apps, e.g.: ui run --apps com.example.shop "打开订单页，读出最近一单的状态"')
+    c = _client(a)
+    jid = c.ui(" ".join(a.goal), [x for x in a.apps.split(",") if x], start=a.start, llm=a.llm,
+               max_steps=a.max_steps, phone=a.phone, budget_tokens=a.budget)
+    print(jid)
+    if a.wait:
+        job = c.wait(jid)
+        out = (job.get("outputs") or {}).get("ui")
+        if not out:
+            _print(job)
+            sys.exit(1)
+        for s in out["steps"]:
+            print(f"  {s['n']:>2}. {s['note']}")
+        print("status:", out["status"])
+        print("result:", out["result"])
+        sys.exit(0 if out["status"] == "done" else 2)
+
+
 def cmd_doctor(a):
     """First thing to run on a phone: what can DroidHive see and use here?"""
     import shutil
@@ -221,6 +266,9 @@ def cmd_doctor(a):
           + ("" if shutil.which("termux-battery-status") else
              "  (install the Termux:API app, then: pkg install termux-api)"))
     print(f"  wake lock      {have('termux-wake-lock')}")
+    from . import ui as _ui
+    print(f"  adb            {have('adb')}" + (f", devices: {_ui.devices() or 'none'}" if shutil.which("adb") else
+                                              "  (only needed to operate the screen: pkg install android-tools)"))
     print(f"  ffmpeg         {have('ffmpeg')}"
           + ("" if shutil.which("ffmpeg") else "  (only needed for pictures and video: pkg install ffmpeg)"))
     problems = []
@@ -358,6 +406,9 @@ def main(argv=None):
     s.add_argument("--allow-code", action="store_true", help="accept python tasks / python tool")
     s.add_argument("--allow-shell", action="store_true", help="accept shell tasks")
     s.add_argument("--allow-net", action="store_true", help="let agents fetch public web pages")
+    s.add_argument("--allow-ui", action="store_true",
+                   help="let tasks operate this phone's screen through adb (inside the apps each task names)")
+    s.add_argument("--adb-serial", help="which adb device this worker operates, as `adb devices` shows it")
     s.add_argument("--max-temp", type=float, default=43.0, help="battery deg C at which to rest")
     s.add_argument("--min-battery", type=int, default=15, help="rest below this %% when unplugged")
     s.add_argument("--local-llm", help="OpenAI-compatible URL of a model server on this phone")
@@ -395,6 +446,22 @@ def main(argv=None):
     s = sub.add_parser("status", help="phones and recent jobs")
     common(s)
     s.set_defaults(fn=cmd_status)
+
+    s = sub.add_parser("ui", help="operate a phone's screen: read it, tap, type (inside named apps only)")
+    s.add_argument("action", choices=["run", "screen", "check"])
+    s.add_argument("goal", nargs="*", help="run: what to get done, in plain words")
+    common(s)
+    s.add_argument("--apps", help="run: packages the agent may operate, comma-separated (required)")
+    s.add_argument("--start", help="run: open this app first")
+    s.add_argument("--phone", help="run: the worker (phone) name to run on")
+    s.add_argument("--llm", default="proxy", choices=["proxy", "local"])
+    s.add_argument("--max-steps", type=int, default=25)
+    s.add_argument("--budget", type=int, help="run: token budget")
+    s.add_argument("--wait", action="store_true")
+    s.add_argument("--serial", help="screen/check: which adb device")
+    s.add_argument("--app", default="com.android.settings", help="check: the app to open")
+    s.add_argument("--tap", default="Battery", help="check: text of the entry to tap")
+    s.set_defaults(fn=cmd_ui)
 
     s = sub.add_parser("extract", help="pull structured fields out of many texts, then report on them")
     s.add_argument("action", choices=["run", "demo", "schema", "estimate", "label-sheet"])

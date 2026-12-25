@@ -24,7 +24,8 @@ FAST_POLICY = {"lease_seconds": 4, "worker_dead_seconds": 8, "spec_min_seconds":
 
 class SimCluster:
     def __init__(self, workers=6, chaos=0.0, llm=None, policy=None, slots=2,
-                 sim_latency=0.0, handicap=None, seed=0, chaos_interval=1.0):
+                 sim_latency=0.0, handicap=None, seed=0, chaos_interval=1.0, worker_args=None):
+        self.worker_args = worker_args or {}  # {worker index: [extra command-line flags]}
         self.n, self.chaos, self.slots, self.latency = workers, chaos, slots, sim_latency
         self.chaos_interval = chaos_interval
         self.handicap = handicap or {}        # {worker index: slowdown factor}
@@ -70,6 +71,7 @@ class SimCluster:
                 "--name", f"phone{i:02d}", "--state-dir", os.path.join(self.dir, f"w{i}"),
                 "--slots", str(self.slots), "--allow-code", "--quiet",
                 "--sim-latency", str(self.latency), "--handicap", str(self.handicap.get(i, 1))]
+        argv += list(self.worker_args.get(i, []))
         return argv, env
 
     def _spawn(self, i):

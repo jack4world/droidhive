@@ -98,6 +98,32 @@ def run_sleep(ctx, p):
     return {"slept": p.get("seconds", 1), "worker": ctx.worker_name}
 
 
+@task("ui", cap="ui")
+def run_ui(ctx, p):
+    """Operate the phone this worker is attached to: see ui.py.
+    payload: {goal, apps: [package, ...], start?: package, llm?: proxy|local, max_steps?, gap?,
+              script?: [...]}   (script: a fixed list of actions instead of a model)"""
+    from . import ui
+    worker = getattr(ctx, "worker", None)
+    phone = ui.Adb(getattr(worker, "adb_serial", None))
+    decide = ui.Script(p["script"]) if p.get("script") else ui.llm_decider(ctx.llm(p.get("llm", "proxy")))
+    lock = getattr(worker, "ui_lock", None)
+    if lock:
+        lock.acquire()                         # one goal at a time per screen
+    try:
+        return _llm_errors(lambda: ui.operate(
+            phone, decide, str(p.get("goal", "")), p.get("apps"), p.get("max_steps", 25), p.get("gap", 1.0),
+            p.get("start"), on_step=lambda steps: ctx.checkpoint({"steps": steps[-5:]}),
+            should_stop=ctx.cancelled))
+    except ui.Refused as e:                    # the task itself is not acceptable (no apps named, ...)
+        raise Fatal(str(e))
+    except ui.UiError as e:
+        raise Fatal(f"这台手机现在操作不了：{e}")
+    finally:
+        if lock:
+            lock.release()
+
+
 def _llm_errors(fn):
     try:
         return fn()
