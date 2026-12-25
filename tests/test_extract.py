@@ -411,6 +411,21 @@ class TestStatistics(unittest.TestCase):
         cats = {c["value"]: c for c in s["fields"][0]["categories"]}
         self.assertEqual((cats["教程攻略"]["metrics"]["likes"]["notable"], cats["用户故事"]["small"]), (1, True))
 
+    def test_crosstab_counts_one_field_within_another_even_without_metrics(self):
+        rows = []
+        for topic, hook, n in (("教程攻略", "提问", 30), ("教程攻略", "故事", 10), ("其他", "提问", 5), ("其他", None, 5)):
+            rows += [dict(GOOD, topic=topic, hook=hook, id=f"{topic}{hook}{i}", text="t", status="ok") for i in range(n)]
+        s = R.aggregate(rows, SCHEMA)                       # no numeric columns at all
+        x = s["crosstab"]
+        self.assertEqual((s["metrics"], s["cross"], x["a"], x["b"]), ([], None, "topic", "hook"))
+        self.assertEqual(x["columns"], SCHEMA["fields"][2]["options"] + [R.UNKNOWN])
+        by = {r["value"]: r for r in x["rows"]}
+        self.assertEqual((by["教程攻略"]["n"], by["教程攻略"]["counts"]["提问"], by["教程攻略"]["counts"]["故事"]), (40, 30, 10))
+        self.assertEqual((by["其他"]["counts"][R.UNKNOWN], by["其他"]["small"]), (5, True))
+        page = R.render_html(s)
+        self.assertIn("交叉分布", page)
+        self.assertIn("75.0%", page)                        # 30 of 40
+
     def test_cross_table_only_lists_large_enough_combinations(self):
         rows = []
         for topic, hook, n, base in (("教程攻略", "提问", 40, 900), ("教程攻略", "故事", 35, 500),

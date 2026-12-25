@@ -1,0 +1,48 @@
+{
+  "name": "product_review",
+  "instructions": "这是一条电商平台或点评网站上的用户评价。看不出评价对象时 category 填 null。",
+  "fields": [
+    {
+      "name": "category",
+      "type": "enum",
+      "description": "评价的是哪一类商品或服务（按你的品类修改选项）",
+      "options": [
+        "书籍",
+        "平板",
+        "手机",
+        "水果",
+        "洗发水",
+        "热水器",
+        "乳制品",
+        "衣服",
+        "电脑",
+        "酒店"
+      ]
+    },
+    {
+      "name": "sentiment",
+      "type": "enum",
+      "description": "整体评价倾向；有褒有贬时选「褒贬都有」",
+      "options": [
+        "正面",
+        "褒贬都有",
+        "负面"
+      ]
+    },
+    {
+      "name": "aspects",
+      "type": "list",
+      "description": "评价里提到的方面",
+      "max_items": 4
+    },
+    {
+      "name": "has_complaint",
+      "type": "bool",
+      "description": "是否包含明确的抱怨或问题"
+    }
+  ],
+  "cross": [
+    "category",
+    "sentiment"
+  ]
+}

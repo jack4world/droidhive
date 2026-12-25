@@ -143,8 +143,20 @@ def aggregate(results, schema, metrics=None, time_field=None, text_field="text",
                           "top": [{"value": v, "n": n, "share": round(n / len(ok), 4) if ok else 0}
                                   for v, n in c.most_common(20)]})
 
-    cross = None
+    cross = crosstab = None
     enums = [f for f in schema["fields"] if f["type"] == "enum"]
+    if len(enums) >= 2:                  # how one field splits across another, in counts
+        a, b = schema.get("cross") or (enums[0]["name"], enums[1]["name"])
+        columns = [o for o in next(f for f in enums if f["name"] == b)["options"]]
+        if any(r.get(b) is None for r in ok):
+            columns.append(UNKNOWN)
+        tally = {}
+        for r in ok:
+            tally.setdefault(_label(r.get(a)), Counter())[_label(r.get(b))] += 1
+        crosstab = {"a": a, "b": b, "columns": columns, "rows": [
+            {"value": v, "n": sum(c.values()), "small": sum(c.values()) < min_n,
+             "counts": {col: c.get(col, 0) for col in columns}}
+            for v, c in sorted(tally.items(), key=lambda kv: (-sum(kv[1].values()), kv[0]))]}
     if len(enums) >= 2 and primary:
         a, b = schema.get("cross") or (enums[0]["name"], enums[1]["name"])
         group = {}
@@ -218,7 +230,7 @@ def aggregate(results, schema, metrics=None, time_field=None, text_field="text",
         "title": schema.get("name", "extract"), "rows": len(results), "status": dict(status),
         "valid_rate": round(len(ok) / max(1, status["ok"] + status["invalid"]), 4),
         "metrics": metrics, "primary": primary, "overall": overall, "fields": fields, "lists": lists,
-        "cross": cross, "hours": hours, "examples": examples, "accuracy": accuracy,
+        "cross": cross, "crosstab": crosstab, "hours": hours, "examples": examples, "accuracy": accuracy,
         "problems": [{"what": k, "n": v} for k, v in problems.most_common(6)],
         "run": run or {}, "min_n": min_n, "comparisons": len(tested), "z_min": z_min}
     summary["findings"] = findings(summary)
@@ -363,6 +375,17 @@ def render_html(s):
                 add(f"<tr><td class=name>{_e(c['value'])} <span class=tag>{label}</span><td>{c['n']:,}"
                     f"<td>{_n(m['median'])}<td>×{m['lift']:g}</tr>")
         add(f"</table></div><p class=muted>只列出不少于 {s['min_n']} 条的组合。</p>")
+
+    if s.get("crosstab") and s["crosstab"]["rows"]:
+        x = s["crosstab"]
+        add(f"<h2>交叉分布（{_e(x['a'])} × {_e(x['b'])}）</h2><div class=scroll><table><tr><th>{_e(x['a'])}<th>条数"
+            + "".join(f"<th>{_e(c)}" for c in x["columns"]) + "</tr>")
+        for r in x["rows"]:
+            add(f"<tr><td class=name>{_e(r['value'])}" + ("<span class=tag>样本少</span>" if r["small"] else "")
+                + f"<td>{r['n']:,}" + "".join(
+                    f"<td>{r['counts'][c]:,} <span class=muted>{_pct(r['counts'][c] / r['n'])}</span>"
+                    for c in x["columns"]) + "</tr>")
+        add("</table></div><p class=muted>百分比是每一行内部的占比。</p>")
 
     if s["hours"]:
         top = max((h["median"] or 0 for h in s["hours"]), default=0) or 1

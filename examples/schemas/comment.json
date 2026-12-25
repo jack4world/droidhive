@@ -1,0 +1,50 @@
+{
+  "name": "comment",
+  "instructions": "这是一条内容评论区里的用户评论。",
+  "fields": [
+    {
+      "name": "intent",
+      "type": "enum",
+      "description": "这条评论主要想表达什么",
+      "options": [
+        "夸奖",
+        "吐槽投诉",
+        "提问咨询",
+        "求购求链接",
+        "分享经历",
+        "玩梗闲聊",
+        "其他"
+      ]
+    },
+    {
+      "name": "sentiment",
+      "type": "enum",
+      "description": "情绪倾向",
+      "options": [
+        "正面",
+        "中性",
+        "负面"
+      ]
+    },
+    {
+      "name": "needs_reply",
+      "type": "bool",
+      "description": "运营是否应该回复（有明确的问题、投诉或购买意向）"
+    },
+    {
+      "name": "mentions_competitor",
+      "type": "bool",
+      "description": "是否提到其他品牌或竞品"
+    },
+    {
+      "name": "topics",
+      "type": "list",
+      "description": "评论谈到的具体点",
+      "max_items": 3
+    }
+  ],
+  "cross": [
+    "intent",
+    "sentiment"
+  ]
+}

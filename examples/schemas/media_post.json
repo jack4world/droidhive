@@ -1,0 +1,58 @@
+{
+  "name": "media_post",
+  "instructions": "这是一条社交媒体或短视频平台上的内容文案。",
+  "fields": [
+    {
+      "name": "topic",
+      "type": "enum",
+      "description": "内容主题",
+      "options": [
+        "产品测评",
+        "教程攻略",
+        "日常记录",
+        "优惠活动",
+        "用户故事",
+        "行业资讯",
+        "其他"
+      ]
+    },
+    {
+      "name": "sentiment",
+      "type": "enum",
+      "description": "整体情绪倾向",
+      "options": [
+        "正面",
+        "中性",
+        "负面"
+      ]
+    },
+    {
+      "name": "hook",
+      "type": "enum",
+      "description": "开头用什么方式吸引人",
+      "options": [
+        "提问",
+        "数字清单",
+        "痛点",
+        "故事",
+        "直接卖点",
+        "其他"
+      ]
+    },
+    {
+      "name": "has_cta",
+      "type": "bool",
+      "description": "是否号召读者做某件事（关注、点击、购买、评论等）"
+    },
+    {
+      "name": "keywords",
+      "type": "list",
+      "description": "最能代表内容的关键词",
+      "max_items": 5
+    }
+  ],
+  "cross": [
+    "topic",
+    "hook"
+  ]
+}

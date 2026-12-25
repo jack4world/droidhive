@@ -1,0 +1,12 @@
+{
+  "name": "product_review",
+  "instructions": "这是一条电商平台、点评网站或微博上的用户评价。「蒙牛」指蒙牛的牛奶等乳制品，「计算机」指笔记本或台式电脑，「平板」指平板电脑。",
+  "fields": [
+    {"name": "category", "type": "enum", "description": "评价的是哪一类商品或服务",
+     "options": ["书籍", "平板", "手机", "水果", "洗发水", "热水器", "蒙牛", "衣服", "计算机", "酒店"]},
+    {"name": "sentiment", "type": "enum", "description": "整体评价倾向", "options": ["正面", "负面"]},
+    {"name": "aspects", "type": "list", "description": "评价里提到的方面", "max_items": 4},
+    {"name": "has_complaint", "type": "bool", "description": "是否包含明确的抱怨或问题"}
+  ],
+  "cross": ["category", "sentiment"]
+}
