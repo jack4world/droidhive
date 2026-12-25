@@ -64,15 +64,21 @@ adb shell am start -n com.termux/.app.TermuxActivity
 sleep 8
 adb shell input text "sh%s$T_HOME/dh/scripts/ci-in-termux.sh"
 adb shell input keyevent 66
-i=0
-until adb shell "run-as com.termux test -f files/home/dh-app.done" 2>/dev/null; do
-  i=$((i + 1)); [ "$i" -gt 60 ] && break
-  sleep 5
-done
+wait_for() {   # $1 = marker file in Termux's home, $2 = tries (5 s apart)
+  i=0
+  until adb shell "run-as com.termux test -f files/home/$1" 2>/dev/null; do
+    i=$((i + 1)); [ "$i" -gt "$2" ] && return 1
+    sleep 5
+  done
+}
+wait_for dh-app.stage1 30 || echo "the battery stage did not finish in time"
+adb shell dumpsys battery reset                       # back to full and on power
+adb shell "run-as com.termux touch files/home/dh-app.go"
+wait_for dh-app.done 60 || echo "the cluster stage did not finish in time"
 adb exec-out screencap -p > /tmp/termux-screen.png || true
-adb shell dumpsys battery reset
 adb shell "run-as com.termux cat files/home/dh-app.log" > /tmp/dh-app.log || { echo "the typed command did not run"; exit 1; }
 cat /tmp/dh-app.log
 grep -q "doctor exit code: 0" /tmp/dh-app.log || { echo "FAILED: the battery reading did not follow the phone (expected 9%)"; exit 1; }
+grep -q "would rest now battery" /tmp/dh-app.log || { echo "FAILED: a flat, unplugged phone should say it would rest"; exit 1; }
 grep -q "sim exit code: 0" /tmp/dh-app.log || { echo "FAILED: the cluster did not come back correct in the app context"; exit 1; }
 echo "app context: battery reading and cluster both OK"
