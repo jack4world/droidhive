@@ -1,5 +1,7 @@
 # DroidHive
 
+[![ci](https://github.com/jack4world/droidhive/actions/workflows/ci.yml/badge.svg)](https://github.com/jack4world/droidhive/actions/workflows/ci.yml)
+
 把一抽屉二手安卓手机变成一个能跑重度 agent 任务的集群。纯 Python 标准库，零依赖，在 Termux 里一条命令启动。
 
 - **集群层**：一个协调器 + 每台手机一个工人进程。任务是 DAG，靠租约、检查点续跑、推测执行和隔离机制，在“手机随时会掉线”的前提下把活干完。
@@ -41,8 +43,8 @@ agent 任务的大部分时间在等模型 API，手机做这件事绰绰有余�
 ## 5 分钟本机试跑（不需要手机，也不需要 API key）
 
 ```bash
-git clone <this repo> && cd droidhive
-python -m unittest discover -s tests -t .     # 67 个测试
+git clone https://github.com/jack4world/droidhive && cd droidhive
+python -m unittest discover -s tests -t .     # 68 个测试
 python -m droidhive sim                       # 6 台“假手机” + 随机 SIGKILL
 ```
 
@@ -57,9 +59,9 @@ faults survived: 10 workers killed, 12 leases lost and re-issued, 0 speculative 
 
 ## 手头没有手机时怎么测
 
-三层，从便宜到接近真机。第一层已经跑通，后两层的脚本写好了但还没运行过。
+三层，从便宜到接近真机。三层都在每次推送时由 GitHub Actions 自动运行，目前全部通过。
 
-**第一层：安卓故障模型（本机，已跑通）。** `droidhive/androidsim.py` 模拟六台各有毛病的二手手机，工人进程本身不做任何修改：它照常调用 `getprop` 和 `termux-battery-status` 读取状态，只是这两个命令换成了按真实输出格式应答的替身。
+**第一层：安卓故障模型（任何电脑）。** `droidhive/androidsim.py` 模拟六台各有毛病的二手手机，工人进程本身不做任何修改：它照常调用 `getprop` 和 `termux-battery-status` 读取状态，只是这两个命令换成了按真实输出格式应答的替身。
 
 ```bash
 python -m droidhive sim --android        # 约 30 秒
@@ -89,9 +91,35 @@ python bench/android_sim.py --scale 2    # 混合负载，带每台手机的统�
 
 它测不出的东西：具体机型和安卓版本的真实行为，比如某款手机读不读得到电池温度、系统到底多久杀一次后台。
 
-**第二层：Termux 官方环境镜像（需要 Docker）。** `sh scripts/termux-docker-test.sh` 在 Termux 自己的 libc、路径和 Python 下跑测试，但没有安卓系统本身。
+**第二层：Termux 官方环境镜像（需要 Docker）。** `sh scripts/termux-docker-test.sh` 在 Termux 自己的 libc、路径和 Python 下跑测试和集群演示，但没有安卓系统本身。
 
-**第三层：真实安卓模拟器 + 真实 Termux 应用（GitHub Actions，公开仓库免费）。** `.github/workflows/ci.yml` 的 `android` 任务启动安卓模拟器、安装 Termux、在里面跑设备探测、测试和一个小集群，还会用 adb 把模拟器电量设成 9% 看读数是否跟着变。把仓库推到 GitHub 就会自动运行。
+**第三层：真实安卓系统 + 真实 Termux 应用（模拟器）。** `.github/workflows/ci.yml` 的 `android` 任务在 Android 11 和 Android 14 模拟器上安装 Termux 和 Termux:API，然后：
+
+- 跑 63 个测试（调度核心、agent、改进循环、安卓相关）；
+- 在这台“手机”上起一个协调器加三个工人的小集群，边杀工人边跑任务，核对结果；
+- 把同样的集群作为 Termux 应用自己的进程再跑一遍（命令是敲进真实终端的）；
+- 用 adb 把电量设成 9% 并拔电，确认读数跟着变、手机判定自己该休息，再恢复。
+
+Android 14 上的实际输出：
+
+```
+  device         unknown Android SDK built for x86_64, Android 14
+  battery        9% plugged=False temp=25.0 C [source: termux-api]
+  would rest now battery
+...
+[map-reduce] primes below 300000: got 25997, expected 25997  OK
+[agent fan-out] 6 sub-agents x 5 steps each: got 3396838, expected 3396838  OK
+faults survived: 5 workers killed, 8 leases lost and re-issued, 0 tasks failed for good
+```
+
+这一层查出来的真问题：
+
+- **电量和温度必须靠 Termux:API。** 在真实安卓上，应用读不到系统的电池文件，原来设想的后备读法在 Android 11 和 14 上都不工作。没装 Termux:API 的手机没有自我保护。
+- 电量读数原来取 `percentage` 字段，模拟器上它和安卓实际广播的电量不一致；现在优先用所有设备都有的 `level`/`scale`。
+- Termux 里没有 `/bin/sh`，测试用的替身命令原来写死了这个路径。
+- GitHub 的运行环境已经没有 Python 3.9，现在的最低要求是 3.11（Termux 自带的是 3.14）。
+
+模拟器仍然不是真机：它不发热，Wi-Fi 不掉线，也没有厂商定制系统的杀后台策略。
 
 云真机平台按分钟计费，面向应用界面测试，不适合让 Termux 工人长时间挂着跑，这里没有采用。
 
@@ -122,15 +150,18 @@ python -m droidhive coordinator --port 8787 --db hive.db
 
 ### 2. 每台手机
 
-1. 从 **F-Droid** 安装 Termux 和 Termux:API（Play 商店的版本过旧）。
+1. 从 **F-Droid** 安装 Termux 和 Termux:API 两个应用（Play 商店的版本过旧）。Termux:API 不是可选的：没有它，手机读不到自己的电量和温度。
 2. 在 Termux 里：
 
 ```bash
 pkg install -y python git termux-api
-git clone <this repo> && cd droidhive
+git clone https://github.com/jack4world/droidhive && cd droidhive
 export DROIDHIVE_TOKEN=<同一个 token>
+python -m droidhive doctor --coordinator http://<协调器IP>:8787   # 先体检：机型、电量、温度、能否连上
 sh scripts/termux-worker.sh http://<协调器IP>:8787 --allow-code
 ```
+
+`doctor` 的 `battery` 一行如果显示 `source: none`，说明 Termux:API 没装好，先解决它再启动工人。
 
 脚本会申请唤醒锁，并在工人退出后自动重启。想开机自启，装 Termux:Boot，把 `scripts/termux-boot.sh` 放进 `~/.termux/boot/`。
 
@@ -353,17 +384,17 @@ final:  v0000 0.439 ± 0.021   ->   v0009 0.867 ± 0.018      # 循环从未接�
 
 ## 已验证与未验证
 
-已验证（本仓库的测试和上面的运行输出）：
+已验证（每次推送自动重跑，见仓库的 Actions 页）：
 
-- 67 个测试全部通过：调度核心、协议签名、agent 循环与检查点、工具沙箱、改进循环的门槛与隔离、端到端集群。
-- 本机多进程模拟集群在持续随机 SIGKILL 下，map-reduce 和 agent 扇出的结果完全正确。
-- 改进循环在本机和模拟集群上都跑通，作弊候选被拦截，日志和存档可检测篡改。
+- 68 个测试在 Linux 上通过（Python 3.11 和 3.14）。
+- 同样的测试和集群演示在 Termux 官方环境镜像里通过。
+- 在 Android 11 和 Android 14 模拟器上，用真实的 Termux 和 Termux:API 应用：63 个测试通过；集群演示在持续杀工人的情况下结果正确，包括作为 Termux 自己的进程运行时；机型、安卓版本、电量、电池温度都能读到，电量低且未充电时手机判定自己该休息。
 - 安卓故障模型（发热、掉电、断网、冻结、杀后台、慢机、时钟错误）下，三个随机种子的混合负载结果全部正确。
+- 改进循环在本机和模拟集群上都跑通，作弊候选被拦截，日志和存档可检测篡改。
 
 未验证，请当作待办：
 
-- **没有在真实安卓手机上跑过。** 设备探测代码已经对着 Termux 命令的输出格式测过，但那是替身命令；不同机型可能需要调整。
-- `.github/workflows/ci.yml` 里的 `termux` 和 `android` 两个任务、`scripts/termux-docker-test.sh`、`scripts/ci-android-emulator.sh` 写好后没有运行过，第一次跑大概率要修一两处细节。
+- **没有在实体手机上跑过。** 模拟器不发热、网络稳定、没有厂商定制系统。真机上的热节流、Wi-Fi 抖动、各品牌的杀后台策略，以及连续运行几天的稳定性，都还没有数据。
 - **真实模型接口没有实际调用过**（这里没有 key）。Anthropic 和 OpenAI 兼容两个 provider 按公开接口格式实现，第一次用请先拿一个小任务试。
 - 改进循环的全部数字来自模拟模型，换成真实模型后噪声水平、接受率和成本都要重新量。
 - 规模只测到 6 个工人进程、单个 job 3 万任务、一次 1.6 万任务的混合负载。上百台手机没有数据；每个槽位占协调器一个线程，几百个槽位以上需要换成事件驱动的服务端。
@@ -395,7 +426,7 @@ droidhive/
 scripts/           Termux 启动脚本；无手机时的测试脚本
 .github/workflows/ 持续集成：测试、Termux 镜像、安卓模拟器
 bench/             压测与各语言对比（core_bench.py、workload.py、lang/）
-tests/             67 个测试
+tests/             68 个测试
 examples/          示例
 ```
 
