@@ -55,15 +55,28 @@ def probe_static():
     return info
 
 
+def battery_percent(d):
+    """Charge level from termux-battery-status output. `level`/`scale` is what
+    Android broadcasts to every app and is present on all devices; `percentage`
+    comes from the fuel gauge and is missing or bogus on some older phones, so
+    it is only the fallback."""
+    level, scale = d.get("level"), d.get("scale")
+    if isinstance(level, (int, float)) and isinstance(scale, (int, float)) and scale > 0 and level >= 0:
+        return int(round(100.0 * level / scale))
+    pct = d.get("percentage")
+    return int(pct) if isinstance(pct, (int, float)) and 0 <= pct <= 100 else None
+
+
 def _battery():
     """(percent, plugged, temp_c, source). Asks Termux:API first, then sysfs;
     source says which one answered ('termux-api', 'sysfs' or None)."""
     if shutil.which("termux-battery-status"):
         try:
             d = json.loads(_run(["termux-battery-status"], timeout=8) or "{}")
-            if "percentage" in d:
+            pct = battery_percent(d)
+            if pct is not None:
                 plugged = str(d.get("plugged", "")).upper() not in ("", "UNPLUGGED")
-                return d["percentage"], plugged, d.get("temperature"), "termux-api"
+                return pct, plugged, d.get("temperature"), "termux-api"
         except Exception:
             pass
     base = "/sys/class/power_supply/battery/"

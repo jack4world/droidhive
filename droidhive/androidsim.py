@@ -171,10 +171,12 @@ class AndroidSimCluster(SimCluster):
 
     def _write_battery(self, i):
         p = self.phones[i]
-        state = {"health": "GOOD", "percentage": int(p["pct"]),
+        state = {"present": True, "technology": "Li-ion", "health": "GOOD",   # the real tool's fields
                  "plugged": "PLUGGED_AC" if p["on_charger"] else "UNPLUGGED",
                  "status": "CHARGING" if p["on_charger"] else "DISCHARGING",
-                 "temperature": round(p["temp"], 1), "current": -350000}
+                 "temperature": round(p["temp"], 1), "voltage": 3900, "current": -350000,
+                 "current_average": -350000, "percentage": int(p["pct"]), "level": int(p["pct"]),
+                 "scale": 100, "charge_counter": 2500000}
         path = os.path.join(self.dir, f"device{i}", "battery.json")
         with open(path + ".tmp", "w") as f:
             json.dump(state, f)

@@ -49,28 +49,30 @@ termux "cd ~/dh && python -m unittest tests.test_hive tests.test_agent tests.tes
 echo "== a small cluster on the phone itself, with workers being killed"
 termux "cd ~/dh && python -m droidhive sim --workers 3 --size 300000 --chunks 12 --subtasks 6"
 
-# ---- from here on: informational. Battery and temperature need the Termux:API app, and
-# ---- they need the app's own context, so the command is typed into the real terminal.
-set +e
-echo "== battery reading through Termux:API, in the app's own context"
-API_URL=$(latest_apk termux/termux-api .apk)
-if [ -n "$API_URL" ] && curl -fsSL -o /tmp/termux-api.apk "$API_URL" && adb install -g /tmp/termux-api.apk; then
-  termux "pkg install -y termux-api"
-  adb shell dumpsys battery unplug
-  adb shell dumpsys battery set level 9
-  adb shell am start -n com.termux/.app.TermuxActivity
-  sleep 8
-  adb shell input text "sh%s$T_HOME/dh/scripts/ci-in-termux.sh"
-  adb shell input keyevent 66
-  i=0
-  until adb shell "run-as com.termux test -f files/home/dh-app.done" 2>/dev/null; do
-    i=$((i + 1)); [ "$i" -gt 30 ] && break
-    sleep 5
-  done
-  adb exec-out screencap -p > /tmp/termux-screen.png
-  adb shell "run-as com.termux cat files/home/dh-app.log" || echo "no log: the typed command did not run"
-  adb shell dumpsys battery reset
-else
-  echo "Termux:API app could not be installed; skipped"
+# ---- Battery and temperature need the Termux:API app, and Termux:API only answers in the
+# ---- app's own context, so this part is typed into the real terminal.
+echo "== in the app's own context: battery through Termux:API, then the cluster again"
+API_URL=$(latest_apk termux/termux-api .apk) || API_URL=""
+if [ -z "$API_URL" ] || ! curl -fsSL -o /tmp/termux-api.apk "$API_URL" || ! adb install -g /tmp/termux-api.apk; then
+  echo "Termux:API app could not be installed; skipping the app-context part"
+  exit 0
 fi
-exit 0
+termux "pkg install -y termux-api"
+adb shell dumpsys battery unplug
+adb shell dumpsys battery set level 9
+adb shell am start -n com.termux/.app.TermuxActivity
+sleep 8
+adb shell input text "sh%s$T_HOME/dh/scripts/ci-in-termux.sh"
+adb shell input keyevent 66
+i=0
+until adb shell "run-as com.termux test -f files/home/dh-app.done" 2>/dev/null; do
+  i=$((i + 1)); [ "$i" -gt 60 ] && break
+  sleep 5
+done
+adb exec-out screencap -p > /tmp/termux-screen.png || true
+adb shell dumpsys battery reset
+adb shell "run-as com.termux cat files/home/dh-app.log" > /tmp/dh-app.log || { echo "the typed command did not run"; exit 1; }
+cat /tmp/dh-app.log
+grep -q "doctor exit code: 0" /tmp/dh-app.log || { echo "FAILED: the battery reading did not follow the phone (expected 9%)"; exit 1; }
+grep -q "sim exit code: 0" /tmp/dh-app.log || { echo "FAILED: the cluster did not come back correct in the app context"; exit 1; }
+echo "app context: battery reading and cluster both OK"

@@ -70,6 +70,23 @@ class TestDevice(unittest.TestCase):
         self.assertEqual((h["battery"], h["plugged"], h["temp"], h["battery_source"]),
                          (10, True, 30.0, "termux-api"))
 
+    def test_reading_matches_what_a_real_termux_api_printed(self):
+        # Captured verbatim from termux-battery-status on Android 11 (emulator, battery forced to 9%).
+        real = json.loads("""{"present": true, "technology": "Li-ion", "health": "GOOD",
+            "plugged": "UNPLUGGED", "status": "CHARGING", "temperature": 25.0, "voltage": 5000,
+            "current": 900000, "current_average": 900000, "percentage": 100, "level": 9,
+            "scale": 100, "charge_counter": 10000}""")
+        self.assertEqual(device.battery_percent(real), 9)                 # what Android reports to apps
+        self.assertEqual(device.battery_percent({"percentage": 57}), 57)  # older Termux:API: no level
+        self.assertEqual(device.battery_percent({"level": 180, "scale": 200}), 90)
+        for junk in ({}, {"percentage": -2147483648}, {"level": -1, "scale": 100, "percentage": 250}):
+            self.assertIsNone(device.battery_percent(junk))
+        with FakeTermux() as t:
+            with open(os.path.join(t.dir, "battery.json"), "w") as f:
+                json.dump(real, f)
+            h = device.HealthProbe(cache_seconds=0).read()
+        self.assertEqual((h["battery"], h["plugged"], h["temp"], h["throttled"]), (9, False, 25.0, "battery"))
+
     def test_no_termux_tools_means_no_readings_and_no_throttling(self):
         old = os.environ["PATH"]
         os.environ["PATH"] = tempfile.mkdtemp()         # a laptop: nothing to ask

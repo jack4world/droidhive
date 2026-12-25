@@ -41,6 +41,10 @@ jobs:
   android:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [30, 34]      # Android 11 and Android 14
     steps:
       - uses: actions/checkout@v4
       - name: Enable KVM for the emulator
@@ -51,7 +55,7 @@ jobs:
       - name: Boot Android, install Termux, run DroidHive in it
         uses: reactivecircus/android-emulator-runner@v2
         with:
-          api-level: 30
+          api-level: ${{ matrix.api }}
           arch: x86_64
           cores: 3
           ram-size: 4096M
@@ -62,6 +66,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: termux-screen
+          name: termux-screen-api${{ matrix.api }}
           path: /tmp/termux-screen.png
           if-no-files-found: ignore
