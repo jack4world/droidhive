@@ -575,7 +575,7 @@ class TestMeasuringARealModel(unittest.TestCase):
         self.assertEqual([(d["id"], d["field"], d["model"], d["human"]) for d in differ],
                          [("r1", "topic", "教程攻略", "其他"), ("r2", "has_cta", "true", "false")])
         page = open(os.path.join(self.d, "report.html"), encoding="utf-8").read()
-        for part in ("95% 区间", "2 / 3", "标注了 4 条，其中 1 条没有参与比较", "disagreements.csv"):
+        for part in ("95% 区间", "<td>topic<td>3<td>66.7%", "标注了 4 条，其中 1 条没有参与比较", "disagreements.csv"):
             self.assertIn(part, page)
 
     def test_estimate_brackets_what_the_simulated_run_measures(self):

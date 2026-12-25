@@ -164,7 +164,11 @@ class Aggregator:
         self.status[r["status"]] += 1
         if r.get("problems"):
             for p in r["problems"].split("；"):
-                self.problems[p.split(":")[0] + ": " + ("不在可选值里" if "可选值" in p else p.split(": ", 1)[-1])] += 1
+                if ": " not in p:              # not about one field ("no JSON object", an unreadable file)
+                    self.problems[p.split("（")[0]] += 1
+                else:
+                    field, what = p.split(": ", 1)
+                    self.problems[field + ": " + ("不在可选值里" if "可选值" in what else what)] += 1
         if r["status"] != "ok":
             return
         if self.metrics is None:               # decide which columns are metrics from the first rows
@@ -546,12 +550,12 @@ def render_html(s):
         if a.get("labelled", a["compared"]) > a["compared"]:
             add(f"<p class=muted>标注了 {a['labelled']:,} 条，其中 {a['labelled'] - a['compared']:,} 条没有参与比较"
                 "（模型答案不合规、没有结果，或不在这次的输入里）。一致率只按参与比较的行计算。</p>")
-        add("<div class=scroll><table><tr><th>字段<th>一致率<th>95% 区间<th>一致 / 比较</tr>"
-            + "".join(f"<tr><td>{_e(k)}<td>{_pct(v)}<td>"
-                      + (f"{_pct(iv[k][0])} – {_pct(iv[k][1])}" if iv.get(k) else "—")
-                      + f"<td>{ct[k][0]:,} / {ct[k][1]:,}</tr>" if k in ct else f"<tr><td>{_e(k)}<td>{_pct(v)}<td>—<td>—</tr>"
+        add("<div class=scroll><table><tr><th>字段<th>条数<th>一致率<th>95% 区间</tr>"
+            + "".join(f"<tr><td>{_e(k)}<td>{ct[k][1]:,}<td>{_pct(v)}<td>"
+                      + (f"{_pct(iv[k][0])} – {_pct(iv[k][1])}" if iv.get(k) else "—") + "</tr>"
+                      if k in ct else f"<tr><td>{_e(k)}<td>—<td>{_pct(v)}<td>—</tr>"
                       for k, v in a["fields"].items())
-            + f"<tr><td>所有字段都一致<td>{_pct(a['all_fields'])}<td>—<td>—</tr></table></div>")
+            + f"<tr><td>所有字段都一致<td>{a['compared']:,}<td>{_pct(a['all_fields'])}<td>—</tr></table></div>")
         add("<p class=muted>区间的意思：样本只有这么多条，真实的一致率大概率落在这个范围里；样本越小范围越宽。"
             + (f"不一致的 {len(a['disagreements']):,} 处逐条列在 disagreements.csv 里，值得看一遍："
                "有时是模型错了，有时是标注或字段定义本身有歧义。" if a.get("disagreements") else "") + "</p>")
