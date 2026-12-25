@@ -236,6 +236,31 @@ class TestInput(unittest.TestCase):
             with self.assertRaises(RUN.InputError, msg=text):
                 RUN.read_rows(self.write(name, text))
 
+    def test_a_file_that_is_not_there_or_not_readable_gets_one_plain_sentence(self):
+        d = tempfile.mkdtemp()
+        for path, part in ((os.path.join(d, "posts.csv"), "找不到文件"), (d, "是一个文件夹")):
+            with self.assertRaises(RUN.InputError) as e:
+                list(RUN.iter_rows(path))
+            self.assertIn(part, str(e.exception))
+        with self.assertRaises(RUN.InputError) as e:
+            RUN.read_rows(os.path.join(d, "posts.csv"))
+        self.assertIn("examples/sample_posts.csv", str(e.exception))     # points at something that does exist
+
+    def test_a_spreadsheet_export_in_gbk_is_read_as_it_is(self):
+        text = "id,text,likes\n1,这款保温杯很好用,12\n2,体验很差，不建议入手,3\n"
+        for encoding in ("gbk", "gb18030", "utf-8", "utf-8-sig"):
+            rows = RUN.read_rows(self.write("a.csv", text, encoding=encoding))
+            self.assertEqual([r["text"] for r in rows], ["这款保温杯很好用", "体验很差，不建议入手"], encoding)
+        big = "id,text\n" + "".join(f"{i},第{i}条内容很长很长很长\n" for i in range(120000))    # past the 1 MB that is sniffed
+        self.assertEqual(sum(1 for _ in RUN.iter_rows(self.write("big.csv", big, encoding="gbk"))), 120000)
+        self.assertEqual(sum(1 for _ in RUN.iter_rows(self.write("big.csv", big))), 120000)
+        path = self.write("bad.csv", "id,text\n1,ok\n")
+        with open(path, "ab") as f:
+            f.write(b"2,\xff\xfe\xff\xff\n")
+        with self.assertRaises(RUN.InputError) as e:
+            RUN.read_rows(path)
+        self.assertIn("编码", str(e.exception))
+
     def test_same_text_is_recognised_despite_spacing_and_width(self):
         self.assertEqual(RUN.text_key("好物 推荐！"), RUN.text_key("  好物\n推荐！ "))
         self.assertEqual(RUN.text_key("ＡＢＣ１２３"), RUN.text_key("ABC123"))      # full-width forms

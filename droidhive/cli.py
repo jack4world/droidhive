@@ -141,7 +141,7 @@ def cmd_extract(a):
         except X.InputError as err:
             sys.exit(str(err))
         print(f"{n} rows to label in {out}; what goes in each column: {os.path.splitext(out)[0]}.guide.txt")
-        print(f"when it is filled in: extract run --input {out} --gold {out} --out check"
+        print(f"when it is filled in: python -m droidhive extract run --input {out} --gold {out} --out check"
               + (f" --schema {a.schema}" if a.schema else ""))
         return
     metrics = [m for m in a.metrics.split(",") if m] if a.metrics else None
@@ -170,6 +170,10 @@ def cmd_extract(a):
               "some rows could not be analysed (the 'problems' column says why, where known)",
               f"({summary['status'].get('failed', 0)} rows have no result). "
               "Run the same command again to try just those.")
+        for err in run["errors"]:
+            print("  what the phones reported:", err.strip().splitlines()[-1][:200])
+        if any("no_llm" in err for err in run["errors"]):
+            print("协调器启动时没有配置模型：启动协调器前先设置 DROIDHIVE_LLM、DROIDHIVE_MODEL 和对应的 key。")
     sys.exit(0 if run["complete"] else 2)
 
 
@@ -446,4 +450,22 @@ def main(argv=None):
     s.set_defaults(fn=cmd_evolve)
 
     a = p.parse_args(argv)
-    a.fn(a)
+    from .protocol import HiveError
+    try:
+        a.fn(a)
+    except HiveError as e:                    # say what to do instead of printing a stack trace
+        url = getattr(a, "coordinator", None) or os.environ.get("DROIDHIVE_URL", "http://127.0.0.1:8787")
+        if e.code == "network":
+            sys.exit(f"连不上协调器 {url}。先在一个终端窗口里启动它（python -m droidhive coordinator），"
+                     "再用 --coordinator 或环境变量 DROIDHIVE_URL 指明它的地址。")
+        if e.code == "unauthorized":
+            sys.exit(f"协调器 {url} 不认这个 token：这里的 DROIDHIVE_TOKEN 要和启动协调器时用的一样。")
+        if e.code == "no_llm":
+            sys.exit("协调器启动时没有配置模型：启动协调器前先设置 DROIDHIVE_LLM、DROIDHIVE_MODEL 和对应的 key。")
+        raise
+    except FileNotFoundError as e:
+        sys.exit(f"找不到文件：{e.filename}")
+    except BrokenPipeError:                   # e.g. piped into `head`
+        sys.exit(0)
+    except KeyboardInterrupt:
+        sys.exit(130)

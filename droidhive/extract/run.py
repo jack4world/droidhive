@@ -16,6 +16,7 @@ Every input row ends up in the results with a status, whatever happened to it:
     skipped   nothing to analyse (empty text and no media)
     unsampled left out of a --sample run
 """
+import codecs
 import csv
 import hashlib
 import json
@@ -35,9 +36,30 @@ class InputError(ValueError):
     pass
 
 
+def open_text(path):
+    """Open a data file as text, saying plainly what is wrong when it cannot be read.
+    A CSV saved by Excel on Chinese Windows is GBK rather than UTF-8; both are accepted."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(1 << 20)
+    except FileNotFoundError:
+        raise InputError(f"找不到文件 {path!r}。这里要写你自己的数据文件的路径（不在当前目录时写完整路径）；"
+                         "仓库里有一个 3 行的样例：examples/sample_posts.csv")
+    except IsADirectoryError:
+        raise InputError(f"{path!r} 是一个文件夹，不是数据文件")
+    except OSError as e:
+        raise InputError(f"打不开 {path!r}：{e.strerror}")
+    encoding = "utf-8-sig"
+    try:
+        codecs.getincrementaldecoder("utf-8")().decode(head)      # a character cut off at the end is fine
+    except UnicodeDecodeError:
+        encoding = "gb18030"
+    return open(path, encoding=encoding, newline="")
+
+
 def iter_rows(path, id_field="id", text_field="text", need_text=True):
     """Yield the rows of a JSONL or CSV file one at a time."""
-    with open(path, encoding="utf-8-sig", newline="") as f:
+    with open_text(path) as f:
         if path.lower().endswith(".csv"):
             rows = csv.DictReader(f)
         else:
@@ -50,13 +72,17 @@ def iter_rows(path, id_field="id", text_field="text", need_text=True):
                             raise InputError(f"{path} line {n}: not valid JSON ({e})")
             rows = jsonl()
         first = True
-        for r in rows:
-            if first:
-                for need in ((id_field, text_field) if need_text else (id_field,)):
-                    if need not in r:
-                        raise InputError(f"{path}: no column {need!r}; columns are {', '.join(map(str, r))}")
-                first = False
-            yield r
+        try:
+            for r in rows:
+                if first:
+                    for need in ((id_field, text_field) if need_text else (id_field,)):
+                        if need not in r:
+                            raise InputError(f"{path}: no column {need!r}; columns are {', '.join(map(str, r))}")
+                    first = False
+                yield r
+        except UnicodeDecodeError:
+            raise InputError(f"{path}: 文件的文字编码既不是 UTF-8 也不是 GBK，读不了。"
+                             "请在 Excel 里另存为“CSV UTF-8”再试")
         if first:
             raise InputError(f"{path}: no rows")
 

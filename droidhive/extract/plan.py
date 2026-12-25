@@ -19,7 +19,7 @@ import os
 import random
 
 from .. import media
-from .run import InputError, text_key
+from .run import InputError, open_text, text_key
 from .schema import _one, system_prompt, user_message, validate_schema
 
 
@@ -70,11 +70,11 @@ def label_sheet(source, schema, out_path, n=200, seed=0, id_field="id", text_fie
 def load_gold(path, schema, id_field="id"):
     """Hand labels -> [{id, fields}]. CSV (a filled-in label sheet) or JSONL ({id, fields})."""
     if not path.lower().endswith(".csv"):
-        with open(path, encoding="utf-8") as f:
+        with open_text(path) as f:
             return [json.loads(line) for line in f if line.strip()]
     by_name = {f["name"]: f for f in schema["fields"]}
     gold, bad = [], []
-    with open(path, encoding="utf-8-sig", newline="") as f:
+    with open_text(path) as f:
         rows = csv.DictReader(f)
         if id_field not in (rows.fieldnames or []):
             raise InputError(f"{path}: no column {id_field!r}")

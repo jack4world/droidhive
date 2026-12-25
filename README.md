@@ -43,20 +43,33 @@ agent 任务的大部分时间在等模型 API，手机做这件事绰绰有余�
 ## 5 分钟本机试跑（不需要手机，也不需要 API key）
 
 ```bash
-git clone https://github.com/jack4world/droidhive && cd droidhive
-python -m unittest discover -s tests -t .     # 154 个测试（图片视频那部分需要 ffmpeg，没装会跳过）
-python -m droidhive sim                       # 6 台“假手机” + 随机 SIGKILL
+git clone https://github.com/jack4world/droidhive
+cd droidhive
+python -m unittest discover -s tests -t .
+python -m droidhive sim
 ```
 
-**在哪个目录执行。** 本文档里所有 `python -m droidhive ...` 命令都要在仓库目录里执行，也就是先 `cd droidhive`；在别的目录执行会报 `No module named droidhive`。数据文件不在仓库目录里时，`--input` 后面写它的完整路径。
+第三行跑全部测试（图片和视频那部分需要 ffmpeg，没装会自动跳过）；第四行起 6 台“假手机”，一边随机杀进程一边跑任务。
+
+**照着敲命令之前，三件事。**
+
+- **在哪个目录执行。** 本文档里所有 `python -m droidhive ...` 命令都要在仓库目录里执行，也就是先 `cd droidhive`；在别的目录执行会报 `No module named droidhive`。
+- **`posts.csv` 这类名字是占位。** 它代表你自己的数据文件，换成真实路径，不在仓库目录里时写完整路径。仓库里自带一个 3 行的样例 `examples/sample_posts.csv`，可以先拿它试。
+- **命令块可以整段粘贴。** 块里只有命令，没有注释；`<协调器IP>` 这种尖括号里的内容要换成你自己的值。
 
 想在任意目录都能用，在仓库目录里装一次，之后用 `droidhive ...` 代替 `python -m droidhive ...`：
 
 ```bash
 cd droidhive
-pip install .                 # 之后在任何目录都可以：droidhive extract demo
-# 系统不允许直接 pip 安装时，装进一个独立环境：
-python -m venv ~/dh-venv && ~/dh-venv/bin/pip install . && ~/dh-venv/bin/droidhive doctor
+pip install .
+```
+
+系统不允许直接 pip 安装时，装进一个独立环境，之后用 `~/dh-venv/bin/droidhive ...`：
+
+```bash
+python -m venv ~/dh-venv
+~/dh-venv/bin/pip install .
+~/dh-venv/bin/droidhive doctor
 ```
 
 `sim` 会在本机起真实的协调器和工人进程，一边随机杀工人一边跑两个任务，并核对结果是否完全正确：
@@ -75,9 +88,11 @@ faults survived: 10 workers killed, 12 leases lost and re-issued, 0 speculative 
 **第一层：安卓故障模型（任何电脑）。** `droidhive/androidsim.py` 模拟六台各有毛病的二手手机，工人进程本身不做任何修改：它照常调用 `getprop` 和 `termux-battery-status` 读取状态，只是这两个命令换成了按真实输出格式应答的替身。
 
 ```bash
-python -m droidhive sim --android        # 约 30 秒
-python bench/android_sim.py --scale 2    # 混合负载，带每台手机的统计
+python -m droidhive sim --android
+python bench/android_sim.py --scale 2
 ```
+
+第一条约 30 秒；第二条是混合负载，结束时给出每台手机的统计。
 
 一次运行的结果（6,584 个任务，34.7 秒，全部正确，没有任务最终失败）：
 
@@ -106,7 +121,7 @@ python bench/android_sim.py --scale 2    # 混合负载，带每台手机的统�
 
 **第三层：真实安卓系统 + 真实 Termux 应用（模拟器）。** `.github/workflows/ci.yml` 的 `android` 任务在 Android 11 和 Android 14 模拟器上安装 Termux 和 Termux:API，然后：
 
-- 跑 137 个测试（调度核心、agent、改进循环、安卓相关、内容提取、模型接口、图片与视频）；
+- 跑 139 个测试（调度核心、agent、改进循环、安卓相关、内容提取、模型接口、图片与视频）；
 - 在这台“手机”上起一个协调器加三个工人的小集群，边杀工人边跑任务，核对结果；
 - 跑一遍内容提取流水线的端到端自检（600 条合成内容）；
 - 装上 Termux 的 ffmpeg，在这台“手机”上缩图、抽帧，跑图片和视频的端到端自检；
@@ -152,12 +167,18 @@ faults survived: 5 workers killed, 8 leases lost and re-issued, 0 tasks failed f
 ### 1. 协调器（任选一台常开的机器）
 
 ```bash
-export DROIDHIVE_TOKEN="$(python -c 'import secrets;print(secrets.token_hex(24))')"   # 记下来，手机上要用
-export DROIDHIVE_LLM=anthropic            # 或 openai（任何 OpenAI 兼容接口，配 OPENAI_BASE_URL）
-export DROIDHIVE_MODEL=<模型名>           # 例如 claude-haiku-5-5
-export ANTHROPIC_API_KEY=...              # key 只放在协调器上
+export DROIDHIVE_TOKEN="$(python -c 'import secrets;print(secrets.token_hex(24))')"
+echo $DROIDHIVE_TOKEN
+export DROIDHIVE_LLM=anthropic
+export DROIDHIVE_MODEL=<模型名>
+export ANTHROPIC_API_KEY=<你的 key>
 python -m droidhive coordinator --port 8787 --db hive.db
 ```
+
+- 第二行把 token 显示出来，记下它：每台手机、以及提交任务的终端都要用同一个。
+- `DROIDHIVE_LLM` 也可以写 `openai`，对应任何 OpenAI 兼容接口，这时改设 `OPENAI_BASE_URL` 和 `OPENAI_API_KEY`。
+- `DROIDHIVE_MODEL` 填模型名，例如 `claude-haiku-5-5`。
+- key 只放在协调器这台机器的环境变量里，不要写进文件，也不要发给别人。
 
 浏览器打开 `http://<协调器IP>:8787/` 可以看每台手机的状态、电量、温度（只读，不显示任务内容）。
 
@@ -170,11 +191,11 @@ python -m droidhive coordinator --port 8787 --db hive.db
 pkg install -y python git termux-api
 git clone https://github.com/jack4world/droidhive && cd droidhive
 export DROIDHIVE_TOKEN=<同一个 token>
-python -m droidhive doctor --coordinator http://<协调器IP>:8787   # 先体检：机型、电量、温度、能否连上
+python -m droidhive doctor --coordinator http://<协调器IP>:8787
 sh scripts/termux-worker.sh http://<协调器IP>:8787 --allow-code
 ```
 
-`doctor` 的 `battery` 一行如果显示 `source: none`，说明 Termux:API 没装好，先解决它再启动工人。要让这台手机处理图片和视频，再装一个 `pkg install -y ffmpeg`，`doctor` 里 `ffmpeg` 一行显示 `found` 即可，不需要别的参数。
+`doctor` 是体检：机型、电量、温度、能否连上协调器。它的 `battery` 一行如果显示 `source: none`，说明 Termux:API 没装好，先解决它再启动工人。要让这台手机处理图片和视频，再装一个 `pkg install -y ffmpeg`，`doctor` 里 `ffmpeg` 一行显示 `found` 即可，不需要别的参数。
 
 脚本会申请唤醒锁，并在工人退出后自动重启。想开机自启，装 Termux:Boot，把 `scripts/termux-boot.sh` 放进 `~/.termux/boot/`。
 
@@ -199,17 +220,15 @@ sh scripts/termux-worker.sh http://<协调器IP>:8787 --allow-code
 ## 提交任务
 
 ```bash
-export DROIDHIVE_URL=http://<协调器IP>:8787 DROIDHIVE_TOKEN=...
-
-# 一个 agent
+export DROIDHIVE_URL=http://<协调器IP>:8787
+export DROIDHIVE_TOKEN=<同一个 token>
 python -m droidhive submit --wait "计算 2 的 64 次方减 1，并说明它是不是质数"
-
-# 允许它把工作拆给其他手机，限制整个 job 的 token 预算
 python -m droidhive submit --wait --delegate --budget 200000 "对比这 12 个开源许可证的专利条款，逐个分析后汇总"
-
 python -m droidhive status
 python -m droidhive job <job_id>
 ```
+
+第三行提交一个 agent；第四行允许它把工作拆给其他手机，并限制整个 job 的 token 预算。
 
 Python API：
 
@@ -246,17 +265,44 @@ def thumbnail(ctx, payload):
 
 把一大批内容（帖子文案、评论、标题，也可以带图片或视频）交给集群，每条抽出结构化字段，再汇总成报表。适合媒体运营数据的批量打标和分析。
 
-```bash
-cd droidhive                                                # 下面的命令都在仓库目录里执行
-# 没有数据也没有 key：合成数据 + 模拟模型，在模拟集群上端到端自检
-python -m droidhive extract demo --items 3000 --out extract_demo
+没有数据也没有 key 时，先跑自检：合成数据加模拟模型，在本机的模拟集群上走完全程。
 
-# 真数据：先抽样看质量和成本，再全量
-python -m droidhive extract schema > schema.json            # 内置的媒体文案字段，按需修改
-python -m droidhive extract run --input posts.csv --schema schema.json --sample 300 --out trial
-python -m droidhive extract run --input posts.csv --schema schema.json --budget 5000000 \
-       --metrics likes,comments,shares --time-field published_at --out full
+```bash
+python -m droidhive extract demo --items 3000 --out extract_demo
 ```
+
+有真数据时（`posts.csv` 换成你自己的文件），先抽样看质量和成本，再全量。这几条需要一个配好模型、有手机在线的协调器，见“上真机”；只有一台电脑时见下面的“只有一台电脑”。
+
+```bash
+python -m droidhive extract schema > schema.json
+python -m droidhive extract run --input posts.csv --schema schema.json --sample 300 --out trial
+python -m droidhive extract run --input posts.csv --schema schema.json --budget 5000000 --metrics likes,comments,shares --time-field published_at --out full
+```
+
+第一条导出内置的媒体文案字段定义，按需修改；第二条只分析随机 300 条，并推算全量要花多少 token；第三条全量，花到 500 万 token 自动停。
+
+**只有一台电脑。** 手机还没到位也可以先真跑：让这台电脑同时当协调器和唯一的一台“手机”。开三个终端窗口，都先 `cd droidhive`，都设同一个 `DROIDHIVE_TOKEN`（随便取一串字符即可）。
+
+窗口一，协调器。模型和 key 的环境变量照“上真机”第 1 步设好，然后（`--host 127.0.0.1` 让它只接受本机的连接）：
+
+```bash
+python -m droidhive coordinator --host 127.0.0.1 --port 8787 --db hive.db
+```
+
+窗口二，工人：
+
+```bash
+python -m droidhive worker --coordinator http://127.0.0.1:8787
+```
+
+窗口三，提交：
+
+```bash
+python -m droidhive extract run --input examples/sample_posts.csv --coordinator http://127.0.0.1:8787 --out try_out
+```
+
+这样跑出来的就是真实模型的答案，花的是真实的 token，先用 3 行样例或 `--sample` 试。这套三窗口的流程在 Linux 上对着按接口格式应答的本地替身验证过；在 macOS 上没有验证过。
+
 
 输入是 CSV 或 JSONL，至少有 `id` 和 `text` 两列（列名可用 `--id-field`、`--text-field` 指定）；其余数字列（点赞、评论、转发、播放）会被自动当作指标。字段定义（schema）支持五种类型：枚举、是否、数字、一句话、列表。
 
@@ -267,12 +313,12 @@ python -m droidhive extract run --input posts.csv --schema schema.json --budget 
 **图片和视频。** 加 `--image-field` 或 `--video-field` 指出哪一列是图片、视频：
 
 ```bash
-# 协调器启动时指定媒体目录；数据里那一列写相对路径（也可以直接写 https:// 地址）
-python -m droidhive coordinator --media-root /data/media ...
-python -m droidhive extract run --input videos.csv --schema examples/schemas/short_video.json \
-       --video-field video --frames 6 --out video_out
-python -m droidhive extract demo --media          # 不用 key：自检图片和视频这条路
+python -m droidhive coordinator --media-root /data/media --port 8787 --db hive.db
+python -m droidhive extract run --input videos.csv --schema examples/schemas/short_video.json --video-field video --frames 6 --out video_out
+python -m droidhive extract demo --media
 ```
+
+协调器启动时用 `--media-root` 指定媒体目录，数据里那一列写相对于它的路径，也可以直接写 `https://` 地址。最后一条不用 key，自检图片和视频这条路。
 
 重活在手机上做：手机取回文件，用 ffmpeg 把图片缩到最长边 768 像素，或者从视频里均匀抽出几帧（默认 4 帧，每帧最长边 512 像素），只把这些小 JPEG 经协调器发给模型。一张 1200 万像素的照片变成约 17 KB，一段 92 MB 的 1080p 视频变成 4 帧共 38 KB。手机上需要 `pkg install ffmpeg`，装了的手机会自动接这类任务；一台都没有时命令会直接报错，不会空等。数据里写的是网址时，手机还要带 `--allow-net`，并且只下载公网地址、不跟随跳转。读不了的文件（不存在、损坏、不是媒体）那一行标为 `failed`，`problems` 列写明原因，其余照常进行。
 
@@ -280,18 +326,25 @@ python -m droidhive extract demo --media          # 不用 key：自检图片和
 
 **接上真实模型前后要做的两件事。**
 
-```bash
-cd droidhive                                                # 在仓库目录里执行
-# 1. 不用 key，先估个量级（按字数估，范围很宽；给了单价就顺便算钱）
-python -m droidhive extract estimate --input /path/to/posts.csv --price-in 2 --price-out 8
+第一件，先估个量级。不用 key，也不用协调器；按字数估，范围很宽，给了每百万 token 的单价就顺便算钱：
 
-# 2. 量一下模型在你的数据上到底准不准
-python -m droidhive extract label-sheet --input /path/to/posts.csv --sample 200 --out labels.csv
-#    用 Excel 打开 labels.csv，把后面几列空格填上（labels.guide.txt 写着每列能填什么），不要参考模型的输出
+```bash
+python -m droidhive extract estimate --input posts.csv --price-in 2 --price-out 8
+```
+
+第二件，量一下模型在你的数据上到底准不准。先生成一张标注表（这一步也不用 key）：
+
+```bash
+python -m droidhive extract label-sheet --input posts.csv --sample 200 --out labels.csv
+```
+
+用 Excel 打开 `labels.csv`，把后面几列空格填上（`labels.guide.txt` 写着每列能填什么），不要参考模型的输出。填好后让模型也做一遍并比对，这一步要有配好模型的协调器和至少一台在线的手机：
+
+```bash
 python -m droidhive extract run --input labels.csv --gold labels.csv --out check
 ```
 
-第二步的报告会按字段给出模型与人工标注的一致率，并附 95% 区间：200 条里一致 180 条，说明真实的一致率大概在 85% 到 93% 之间，而不是恰好 90%。每一处不一致都列在 `disagreements.csv` 里，值得逐条看：有时是模型错了，有时是标注错了，更多时候是字段定义本身有歧义，改字段比换模型管用。`--sample N` 则是只花 N 条的钱，按实测用量推算全量成本。
+这份报告会按字段给出模型与人工标注的一致率，并附 95% 区间：200 条里一致 180 条，说明真实的一致率大概在 85% 到 93% 之间，而不是恰好 90%。每一处不一致都列在 `disagreements.csv` 里，值得逐条看：有时是模型错了，有时是标注错了，更多时候是字段定义本身有歧义，改字段比换模型管用。`--sample N` 则是只花 N 条的钱，按实测用量推算全量成本。
 
 设计上的几个保证：
 
@@ -349,15 +402,26 @@ python -m droidhive extract run --input labels.csv --gold labels.csv --out check
 这部分实现的是这样一条原则：**系统可以提出修改，但不能自己决定修改是否算数。** 固定基础模型，只改 harness（系统提示词、工具开关、步数、自检等），每个候选都要过一道它看不到、也改不了的门。集群在这里的作用是把每个候选的几百次评测分给所有手机并行跑。
 
 ```bash
-python -m droidhive evolve init   --ws evolve_ws          # 切四份数据，建工作区
-python -m droidhive evolve noise  --ws evolve_ws          # 先量噪声，再定门槛
-python -m droidhive evolve run    --ws evolve_ws --steps 30
-python -m droidhive evolve status --ws evolve_ws          # 存档、接受记录、校验日志链
-python -m droidhive evolve final  --ws evolve_ws          # 里程碑验收（人来跑）
-python -m droidhive evolve ignition --ws evolve_ws        # 检验“改进者”有没有变好
-python -m droidhive evolve promote v0009 --ws evolve_ws --to harness.json   # 人看 diff 后批准
-python -m droidhive submit --harness harness.json "..."   # 用批准过的 harness 干活
+python -m droidhive evolve init --ws evolve_ws
+python -m droidhive evolve noise --ws evolve_ws
+python -m droidhive evolve run --ws evolve_ws --steps 30
+python -m droidhive evolve status --ws evolve_ws
+python -m droidhive evolve final --ws evolve_ws
+python -m droidhive evolve ignition --ws evolve_ws
+python -m droidhive evolve promote v0009 --ws evolve_ws --to harness.json
+python -m droidhive submit --harness harness.json "..."
 ```
+
+| 子命令 | 作用 |
+|---|---|
+| `init` | 切四份数据，建工作区 |
+| `noise` | 先量噪声，再定门槛 |
+| `run` | 跑若干步“提出修改、过门、记录” |
+| `status` | 存档、接受记录、校验日志链 |
+| `final` | 里程碑验收，由人来跑 |
+| `ignition` | 检验“改进者”自己有没有变好 |
+| `promote` | 人看过 diff 后批准某个版本 |
+| `submit --harness` | 用批准过的 harness 干活 |
 
 加 `--cluster http://<协调器>:8787` 就在手机上评测；加 `--llm proxy` 用真实模型（默认 `sim` 是模拟模型，见下）；`--improver llm` 让模型来提修改（默认是不需要模型的结构化随机变异）；`--tasks my.jsonl` 换成你自己的任务（`{id, prompt, answer}`，至少 200 条）。
 
@@ -485,9 +549,9 @@ final:  v0000 0.439 ± 0.021   ->   v0009 0.867 ± 0.018      # 循环从未接�
 
 已验证（每次推送自动重跑，见仓库的 Actions 页）：
 
-- 154 个测试在 Linux 上通过（Python 3.11 和 3.14），其中图片和视频的测试用真实的 ffmpeg。
+- 157 个测试在 Linux 上通过（Python 3.11 和 3.14），其中图片和视频的测试用真实的 ffmpeg。
 - 同样的测试和集群演示在 Termux 官方环境镜像里通过。
-- 在 Android 11 和 Android 14 模拟器上，用真实的 Termux 和 Termux:API 应用：137 个测试通过；内容提取流水线的端到端自检通过；用 Termux 自己的 ffmpeg 缩图、抽帧的端到端自检通过；集群演示在持续杀工人的情况下结果正确，包括作为 Termux 自己的进程运行时；机型、安卓版本、电量、电池温度都能读到，电量低且未充电时手机判定自己该休息。
+- 在 Android 11 和 Android 14 模拟器上，用真实的 Termux 和 Termux:API 应用：139 个测试通过；内容提取流水线的端到端自检通过；用 Termux 自己的 ffmpeg 缩图、抽帧的端到端自检通过；集群演示在持续杀工人的情况下结果正确，包括作为 Termux 自己的进程运行时；机型、安卓版本、电量、电池温度都能读到，电量低且未充电时手机判定自己该休息。
 - 安卓故障模型（发热、掉电、断网、冻结、杀后台、慢机、时钟错误）下，三个随机种子的混合负载结果全部正确。
 - 改进循环在本机和模拟集群上都跑通，作弊候选被拦截，日志和存档可检测篡改。
 
@@ -529,7 +593,7 @@ droidhive/
 scripts/           Termux 启动脚本；无手机时的测试脚本
 .github/workflows/ 持续集成：测试、Termux 镜像、安卓模拟器
 bench/             压测与各语言对比（core_bench.py、workload.py、lang/）
-tests/             154 个测试
+tests/             157 个测试
 examples/          示例
 ```
 

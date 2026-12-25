@@ -203,6 +203,33 @@ class TestExtractOnCluster(unittest.TestCase):
         self.assertIn("200 rows", est.stdout)
         self.assertIn("cost", est.stdout)
 
+    def test_command_line_says_what_is_wrong_in_one_sentence(self):
+        d = tempfile.mkdtemp()
+        sample = os.path.join(ROOT, "examples", "sample_posts.csv")
+        with SimCluster(1) as c:
+            def cli(*a, token=c.token, url=c.url):
+                env = dict(os.environ, DROIDHIVE_TOKEN=token, PYTHONPATH=ROOT, PYTHONIOENCODING="utf-8")
+                return subprocess.run([sys.executable, "-m", "droidhive", "extract"] + list(a) + ["--coordinator", url],
+                                      env=env, capture_output=True, text=True, cwd=d)
+            cases = [
+                (cli("label-sheet", "--input", "posts.csv", "--sample", "200", "--out", "labels.csv"), "找不到文件 'posts.csv'"),
+                (cli("estimate", "--input", d), "是一个文件夹"),
+                (cli("run", "--input", sample, "--schema", "nope.json"), "找不到文件：nope.json"),
+                (cli("run", "--input", sample, "--gold", "nope.csv"), "找不到文件 'nope.csv'"),
+                (cli("run", "--input", sample, url="http://127.0.0.1:9"), "连不上协调器 http://127.0.0.1:9"),
+                (cli("run", "--input", sample, token="wrong"), "不认这个 token"),
+            ]
+            no_model = cli("run", "--input", sample, "--out", "o")      # a coordinator started without a model
+        for run, part in cases:
+            self.assertEqual(run.returncode, 1, run.stderr[-300:])
+            self.assertIn(part, run.stderr)
+            self.assertNotIn("Traceback", run.stderr)
+            self.assertEqual(len(run.stderr.strip().splitlines()), 1, run.stderr)
+        self.assertEqual(no_model.returncode, 2)
+        self.assertIn("NOT COMPLETE", no_model.stdout)
+        self.assertIn("没有配置模型", no_model.stdout)
+        self.assertNotIn("Traceback", no_model.stderr)
+
     def test_through_the_coordinator_to_a_model_over_http(self):
         rows, gold = generate(160, seed=9)
         truth = {user_message(r["text"]): r["sim"] for r in rows if r["text"].strip()}
