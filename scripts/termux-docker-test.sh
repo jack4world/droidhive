@@ -1,7 +1,7 @@
 #!/bin/sh
 # No phone at hand? If you have Docker, this runs the tests inside the official
 # Termux environment image (Termux's libc, paths and Python, without Android itself).
-# NOTE: written without being run (no Docker registry access where this was developed).
+# The CI job `termux` runs these same commands on every push.
 set -eu
 cd "$(dirname "$0")/.."
 docker run --rm -v "$PWD":/work:ro termux/termux-docker:x86_64 bash -c '
