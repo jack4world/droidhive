@@ -344,7 +344,14 @@ python -m droidhive extract label-sheet --input posts.csv --sample 200 --out lab
 python -m droidhive extract run --input labels.csv --gold labels.csv --out check
 ```
 
-这份报告会按字段给出模型与人工标注的一致率，并附 95% 区间：200 条里一致 180 条，说明真实的一致率大概在 85% 到 93% 之间，而不是恰好 90%。每一处不一致都列在 `disagreements.csv` 里，值得逐条看：有时是模型错了，有时是标注错了，更多时候是字段定义本身有歧义，改字段比换模型管用。`--sample N` 则是只花 N 条的钱，按实测用量推算全量成本。
+手头没有自己的数据时，可以先用公开数据量一遍：下面第一条从公开的中文电商评价语料里取 200 条真实评价（自带品类和褒贬标签，下载到本机，不进仓库），第二条让模型作答并与标签比对。细节见 `bench/realtext/README.md`。
+
+```bash
+python bench/realtext/get_sample.py
+python -m droidhive extract run --input real_sample/reviews.jsonl --gold real_sample/gold.jsonl --schema bench/realtext/review_schema.json --coordinator http://127.0.0.1:8787 --out real_check
+```
+
+报告会按字段给出模型与人工标注的一致率，并附 95% 区间：200 条里一致 180 条，说明真实的一致率大概在 85% 到 93% 之间，而不是恰好 90%。每一处不一致都列在 `disagreements.csv` 里，值得逐条看：有时是模型错了，有时是标注错了，更多时候是字段定义本身有歧义，改字段比换模型管用。`--sample N` 则是只花 N 条的钱，按实测用量推算全量成本。
 
 设计上的几个保证：
 

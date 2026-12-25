@@ -18,3 +18,7 @@ labels.guide.txt
 build/
 *.egg-info/
 dist/
+real_sample/
+real_check/
+try_out/
+check/

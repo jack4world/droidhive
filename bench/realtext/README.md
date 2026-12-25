@@ -1,4 +1,22 @@
-# Blind check on real review text
+# Real review text
+
+## Measuring a real model without data of your own
+
+`get_sample.py` downloads the public review set to your machine and draws a labelled sample
+(200 reviews by default, spread evenly over ten product categories and positive/negative):
+
+    python bench/realtext/get_sample.py
+    python -m droidhive extract run --input real_sample/reviews.jsonl --gold real_sample/gold.jsonl --schema bench/realtext/review_schema.json --coordinator http://127.0.0.1:8787 --out real_check
+
+The second command needs a coordinator with a model and one worker running. It prints, and
+`real_check/report.html` shows, how often the model agrees with the corpus's own labels, with
+95% intervals; `real_check/disagreements.csv` lists every row where it does not. Expect some
+disagreement that is the labels' doing, not the model's: see the notes below.
+
+The reviews are third-party data (SophonPlus/ChineseNlpCorpus, `online_shopping_10_cats`),
+fetched at run time and never stored in this repository.
+
+## The blind check that was done without a key
 
 What this is: 120 real Chinese product reviews (public `online_shopping_10_cats` set from
 SophonPlus/ChineseNlpCorpus, 12 per category, half positive, half negative) were shown to
