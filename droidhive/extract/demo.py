@@ -8,10 +8,10 @@ from .schema import MEDIA_SCHEMA
 from .synth import PLANTED, generate
 
 
-def top_category(summary, field, metric):
+def flagged(summary, field, metric):
+    """Categories the report marks as clearly higher than the rest."""
     f = next(x for x in summary["fields"] if x["name"] == field)
-    cs = [c for c in f["categories"] if not c["small"] and c["metrics"][metric]["median"] is not None]
-    return max(cs, key=lambda c: c["metrics"][metric]["median"])["value"]
+    return sorted(c["value"] for c in f["categories"] if c["metrics"][metric]["notable"] == 1)
 
 
 def check(rows, results, summary):
@@ -28,14 +28,18 @@ def check(rows, results, summary):
          f"{summary['run']['analysed_texts']} 次分析，{summary['run']['duplicates']} 条重复"),
         ("分类字段与标注一致率不低于 95%", all(v >= 0.95 for k, v in acc["fields"].items() if k != "keywords"),
          str(acc["fields"])),
-        ("找到了埋进去的规律：点赞最高的主题", top_category(summary, "topic", "likes") == PLANTED["top_topic"],
-         top_category(summary, "topic", "likes")),
-        ("找到了埋进去的规律：点赞最高的开头方式", top_category(summary, "hook", "likes") == PLANTED["top_hook"],
-         top_category(summary, "hook", "likes")),
-        ("找到了埋进去的规律：转发最多的主题", top_category(summary, "topic", "shares") == PLANTED["most_shared_topic"],
-         top_category(summary, "topic", "shares")),
-        ("找到了埋进去的规律：评论最多的情绪", top_category(summary, "sentiment", "comments") == PLANTED["most_commented_sentiment"],
-         top_category(summary, "sentiment", "comments")),
+        ("报告标出了埋进去的规律：点赞明显更高的主题", PLANTED["top_topic"] in flagged(summary, "topic", "likes"),
+         "、".join(flagged(summary, "topic", "likes")) or "无"),
+        ("报告标出了埋进去的规律：点赞明显更高的开头方式", PLANTED["top_hook"] in flagged(summary, "hook", "likes"),
+         "、".join(flagged(summary, "hook", "likes")) or "无"),
+        ("报告标出了埋进去的规律：转发明显更多的主题", PLANTED["most_shared_topic"] in flagged(summary, "topic", "shares"),
+         "、".join(flagged(summary, "topic", "shares")) or "无"),
+        ("报告标出了埋进去的规律：评论明显更多的情绪",
+         flagged(summary, "sentiment", "comments") == [PLANTED["most_commented_sentiment"]],
+         "、".join(flagged(summary, "sentiment", "comments")) or "无"),
+        ("没埋规律的地方没有被标出来（情绪、号召与点赞无关）",
+         flagged(summary, "sentiment", "likes") == [] and flagged(summary, "has_cta", "likes") == [],
+         "、".join(flagged(summary, "sentiment", "likes") + flagged(summary, "has_cta", "likes")) or "无"),
     ]
 
 
