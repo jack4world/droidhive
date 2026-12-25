@@ -1,0 +1,125 @@
+"""What kind of phone is this, and is it healthy enough to take work right now?
+
+Works inside Termux on Android and degrades gracefully everywhere else (on a
+laptop every reading is simply None and nothing is ever throttled).
+"""
+import glob
+import json
+import os
+import platform
+import shutil
+import subprocess
+import time
+
+
+def _run(argv, timeout=5):
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout).stdout.strip()
+    except Exception:
+        return ""
+
+
+def _meminfo():
+    out = {}
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                k, v = line.split(":", 1)
+                out[k] = int(v.split()[0]) // 1024  # MB
+    except Exception:
+        pass
+    return out
+
+
+def microbench(seconds=0.15):
+    """Pure-Python loop speed, in millions of iterations per second."""
+    n, t0 = 0, time.perf_counter()
+    while time.perf_counter() - t0 < seconds:
+        x = 0
+        for i in range(20000):
+            x += i * i % 7
+        n += 20000
+    return round(n / (time.perf_counter() - t0) / 1e6, 3)
+
+
+def probe_static():
+    mem = _meminfo()
+    info = {"cores": os.cpu_count() or 1, "ram_mb": mem.get("MemTotal", 0),
+            "arch": platform.machine(), "python": platform.python_version(),
+            "perf": microbench(), "android": None, "model": platform.node()}
+    if shutil.which("getprop"):
+        info["android"] = _run(["getprop", "ro.build.version.release"]) or None
+        model = " ".join(x for x in (_run(["getprop", "ro.product.manufacturer"]),
+                                     _run(["getprop", "ro.product.model"])) if x)
+        info["model"] = model or info["model"]
+    return info
+
+
+def _battery():
+    """(percent, plugged, temp_c); needs the Termux:API app, else falls back to sysfs."""
+    if shutil.which("termux-battery-status"):
+        try:
+            d = json.loads(_run(["termux-battery-status"], timeout=8) or "{}")
+            if "percentage" in d:
+                plugged = str(d.get("plugged", "")).upper() not in ("", "UNPLUGGED")
+                return d["percentage"], plugged, d.get("temperature")
+        except Exception:
+            pass
+    base = "/sys/class/power_supply/battery/"
+    try:
+        pct = int(open(base + "capacity").read())
+        status = open(base + "status").read().strip().lower()
+        try:
+            temp = int(open(base + "temp").read()) / 10.0
+        except Exception:
+            temp = None
+        return pct, status in ("charging", "full"), temp
+    except Exception:
+        return None, None, None
+
+
+def _cpu_temp():
+    best = None
+    for p in glob.glob("/sys/class/thermal/thermal_zone*/temp"):
+        try:
+            v = int(open(p).read().strip())
+            v = v / 1000.0 if v > 1000 else float(v)
+            if 5 < v < 120 and (best is None or v > best):
+                best = v
+        except Exception:
+            pass
+    return best
+
+
+class HealthProbe:
+    def __init__(self, max_temp=43.0, min_battery=15, cache_seconds=20):
+        self.max_temp, self.min_battery, self.cache = max_temp, min_battery, cache_seconds
+        self._at, self._last, self._resting = 0.0, {}, None
+
+    def read(self):
+        if time.time() - self._at < self.cache and self._last:
+            return self._last
+        pct, plugged, btemp = _battery()
+        h = {"battery": pct, "plugged": plugged, "temp": btemp, "cpu_temp": _cpu_temp(),
+             "mem_free_mb": _meminfo().get("MemAvailable")}
+        try:
+            h["load"] = round(os.getloadavg()[0], 2)
+        except Exception:
+            pass
+        h["throttled"] = self._throttle(h)
+        self._at, self._last = time.time(), h
+        return h
+
+    def _throttle(self, h):
+        """Old batteries are the real hazard of a phone farm: back off early, and
+        only come back after cooling a few degrees so we do not flap."""
+        temp, pct = h.get("temp"), h.get("battery")
+        margin = 3.0 if self._resting == "hot" else 0.0
+        if temp is not None and temp >= self.max_temp - margin:
+            self._resting = "hot"
+        elif pct is not None and not h.get("plugged") and pct <= self.min_battery + (
+                5 if self._resting == "battery" else 0):
+            self._resting = "battery"
+        else:
+            self._resting = None
+        return self._resting

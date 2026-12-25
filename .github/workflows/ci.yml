@@ -1,0 +1,59 @@
+# Three levels of "is it right?", from cheapest to closest to a real phone.
+#   tests           unit + end-to-end tests and the Android fault model, on plain Linux
+#   termux          the same tests inside the official Termux userland image (bionic libc, Termux Python)
+#   android         a real Android system in an emulator, with the real Termux app installed
+# NOTE: the `termux` and `android` jobs were written without being run. Expect to fix
+# a detail or two on the first push; the `tests` job mirrors what was run locally.
+name: ci
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.9", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m unittest discover -s tests -t .
+      - run: python -m droidhive sim
+      - run: python bench/android_sim.py --scale 2
+
+  termux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run the tests inside Termux's own environment
+        run: |
+          docker run --rm -v "$PWD":/work:ro termux/termux-docker:x86_64 bash -c '
+            set -e
+            apt update && apt install -yq python
+            cp -r /work "$HOME/droidhive" && cd "$HOME/droidhive"
+            python -c "from droidhive.device import probe_static, HealthProbe; print(probe_static()); print(HealthProbe().read())"
+            python -m unittest tests.test_hive tests.test_agent tests.test_evolve tests.test_android
+            python -m droidhive sim --workers 3 --size 300000 --chunks 12 --subtasks 6
+          '
+
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Enable KVM for the emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Boot Android, install Termux, run DroidHive in it
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 30
+          arch: x86_64
+          disable-animations: true
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          script: sh scripts/ci-android-emulator.sh
