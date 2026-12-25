@@ -170,6 +170,13 @@ def cmd_extract(a):
         for name, rate in acc["fields"].items():
             lo, hi = acc["interval"][name]
             print(f"  {name:<14} {rate:6.1%}   95% interval {lo:.1%} to {hi:.1%}   ({acc['counts'][name][0]} of {acc['counts'][name][1]})")
+        for name, n in acc.get("unanswered", {}).items():
+            if n:
+                print(f"  {name}: the model left {n} of these empty (it is told to, when the text does not say)")
+        if acc.get("patterns"):
+            print("  most common disagreements (field: label -> model's answer):")
+            for x in acc["patterns"][:8]:
+                print(f"    {x['n']:>4}  {x['field']}: {x['human']} -> {'(empty)' if x['model'] is None else x['model']}")
         if acc["disagreements"]:
             print(f"  every disagreement is listed in {a.out}/disagreements.csv")
     print(f"written to {a.out}/: results.csv, results.jsonl, summary.json, report.html")

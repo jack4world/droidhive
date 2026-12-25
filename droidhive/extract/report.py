@@ -157,6 +157,7 @@ class Aggregator:
         self.acc = {n: [0, 0] for n in self.names}
         self.acc_both = self.acc_all = 0
         self.differ = []                     # the first rows where model and person disagree
+        self.confused = Counter()            # (field, label, model's answer) -> how often
         self.buffer, self.best = [], {}
 
     def add(self, r):
@@ -223,6 +224,8 @@ class Aggregator:
                     self.acc[n][0] += same
                     self.acc[n][1] += 1
                     hit &= same
+                    if not same and not isinstance(b, list):
+                        self.confused[(n, b, a)] += 1
                     if not same and len(self.differ) < 2000:
                         self.differ.append({"id": str(r[self.id_field]), "field": n, "model": a, "human": b,
                                             "text": str(r.get(self.text_field) or "")[:300]})
@@ -324,6 +327,12 @@ class Aggregator:
                         "fields": {n: round(c / t, 4) for n, (c, t) in self.acc.items() if t},
                         "counts": {n: [c, t] for n, (c, t) in self.acc.items() if t},
                         "interval": {n: wilson(c, t) for n, (c, t) in self.acc.items() if t},
+                        # what the disagreements are made of: which label was taken for what, and how
+                        # often the model gave no answer at all (it is told to leave unknowable fields empty)
+                        "unanswered": {n: sum(k for (f, _, a), k in self.confused.items() if f == n and a is None)
+                                       for n in self.acc if self.acc[n][1]},
+                        "patterns": [{"field": f, "human": h, "model": a, "n": k}
+                                     for (f, h, a), k in self.confused.most_common(12)],
                         "disagreements": self.differ}
 
         z_min = z_threshold(len(tested))
@@ -406,7 +415,7 @@ CSS = """
 :root{color-scheme:light;--surface:#ffffff;--panel:#f6f6f6;--text:#191919;--muted:#666666;--rule:#e3e3e3;--bar:#257de0}
 @media (prefers-color-scheme:dark){:root{color-scheme:dark;--surface:#191919;--panel:#232323;--text:#efefef;--muted:#9c9c9c;--rule:#333333;--bar:#338ced}}
 *{box-sizing:border-box}body{margin:0;background:var(--surface);color:var(--text);font:15px/1.55 system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif}
-main{max-width:780px;margin:0 auto;padding:20px 16px 48px}h1{font-size:22px;margin:0 0 2px}h2{font-size:17px;margin:34px 0 10px}
+main{max-width:780px;margin:0 auto;padding:20px 16px 48px}h1{font-size:22px;margin:0 0 2px}h2{font-size:17px;margin:34px 0 10px}h3{font-size:15px;margin:22px 0 8px}
 .sub,.muted{color:var(--muted)}.sub{margin:0 0 18px;font-size:13px}
 .tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}
 .tile{background:var(--panel);border-radius:10px;padding:12px 14px}.tile b{display:block;font-size:22px;font-weight:600}.tile span{color:var(--muted);font-size:12.5px}
@@ -556,6 +565,15 @@ def render_html(s):
                       if k in ct else f"<tr><td>{_e(k)}<td>—<td>{_pct(v)}<td>—</tr>"
                       for k, v in a["fields"].items())
             + f"<tr><td>所有字段都一致<td>{a['compared']:,}<td>{_pct(a['all_fields'])}<td>—</tr></table></div>")
+        if a.get("patterns"):
+            show = lambda v: "（没有作答）" if v is None else ("是" if v is True else "否" if v is False else str(v))
+            add("<h3>不一致主要出在哪</h3><div class=scroll><table><tr><th>字段<th>标注<th>模型<th>次数</tr>"
+                + "".join(f"<tr><td>{_e(x['field'])}<td>{_e(show(x['human']))}<td>{_e(show(x['model']))}<td>{x['n']:,}</tr>"
+                          for x in a["patterns"]) + "</table></div>")
+            blank = {k: v for k, v in a.get("unanswered", {}).items() if v}
+            if blank:
+                add("<p class=muted>其中模型没有作答的：" + "；".join(f"{_e(k)} {v:,} 条" for k, v in blank.items())
+                    + "。提示词要求“确实无法判断就留空”，所以留空往往说明内容里没有这项信息，不一定是模型错了。</p>")
         add("<p class=muted>区间的意思：样本只有这么多条，真实的一致率大概率落在这个范围里；样本越小范围越宽。"
             + (f"不一致的 {len(a['disagreements']):,} 处逐条列在 disagreements.csv 里，值得看一遍："
                "有时是模型错了，有时是标注或字段定义本身有歧义。" if a.get("disagreements") else "") + "</p>")

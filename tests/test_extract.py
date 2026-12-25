@@ -593,6 +593,12 @@ class TestMeasuringARealModel(unittest.TestCase):
         a = s["accuracy"]
         self.assertEqual((a["labelled"], a["compared"], a["counts"]["topic"]), (4, 3, [2, 3]))
         self.assertEqual(a["interval"]["topic"], R.wilson(2, 3))
+        self.assertEqual(a["patterns"], [{"field": "topic", "human": "其他", "model": "教程攻略", "n": 1},
+                                         {"field": "has_cta", "human": False, "model": True, "n": 1}])
+        blank = [dict(r, topic=None) for r in rows]
+        b = R.aggregate(blank, SCHEMA, gold=gold)["accuracy"]
+        self.assertEqual((b["unanswered"]["topic"], b["counts"]["topic"]), (3, [0, 3]))
+        self.assertIn("没有作答", R.render_html(R.aggregate(blank, SCHEMA, gold=gold)))
         self.assertEqual([(d["id"], d["field"], d["model"], d["human"]) for d in a["disagreements"]],
                          [("r1", "topic", "教程攻略", "其他"), ("r2", "has_cta", True, False)])
         RUN.write_outputs(self.d, rows, SCHEMA, s)
