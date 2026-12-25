@@ -20,7 +20,9 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: ffmpeg, for the picture and video tests
-        run: sudo apt-get update -q && sudo apt-get install -yq ffmpeg
+        # without the "recommended" extras (hardware-acceleration drivers and the like): a fraction
+        # of the download, which on a slow runner was the difference between 1 and 17 minutes
+        run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends ffmpeg
       - run: python -m unittest discover -s tests -t .
         env:
           DROIDHIVE_REQUIRE_MEDIA: "1"      # fail, do not skip, if ffmpeg is missing
