@@ -194,7 +194,7 @@ def run_stream(client, source, schema, out_dir=None, llm="proxy", chunk=None, bu
                sample=None, seed=0, gold=None, metrics=None, time_field=None, id_field="id",
                text_field="text", max_chars=2000, sim_noise=None, timeout=None, progress=None,
                window=400, fresh=False, collect=False, forget=True, image_field=None, video_field=None,
-               frames=4, batch=1, parallel=None):
+               frames=4, batch=1, parallel=None, terse=False, keep_raw=False):
     """`source` is a function returning a fresh iterator over the input rows."""
     validate_schema(schema)
     # texts go 20 to a task; a picture or a video is much more work, so those go 5 to a task
@@ -218,7 +218,7 @@ def run_stream(client, source, schema, out_dir=None, llm="proxy", chunk=None, bu
     try:
         return _run(W, client, source, schema, out_dir, llm, chunk, budget_tokens, sample, seed, gold, metrics,
                     time_field, id_field, text_field, max_chars, sim_noise, timeout, progress, window, collect,
-                    forget, image_field, video_field, frames, batch, parallel)
+                    forget, image_field, video_field, frames, batch, parallel, terse, keep_raw)
     finally:
         W.db.close()
         if tmp:
@@ -227,11 +227,13 @@ def run_stream(client, source, schema, out_dir=None, llm="proxy", chunk=None, bu
 
 def _run(W, client, source, schema, out_dir, llm, chunk, budget_tokens, sample, seed, gold, metrics,
          time_field, id_field, text_field, max_chars, sim_noise, timeout, progress, window, collect,
-         forget, image_field, video_field, frames, per_call, parallel):
+         forget, image_field, video_field, frames, per_call, parallel, terse, keep_raw):
     started = time.time()
     settings = [schema, llm, max_chars, id_field, text_field, image_field, video_field, frames]
     if per_call > 1:                  # answers given in batches are a different experiment from answers given singly
         settings.append({"batch": per_call})
+    if terse:                         # so are answers to a differently worded request
+        settings.append({"terse": True})
     finger = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()[:16]
     if W.meta("fingerprint") not in (None, finger):
         raise InputError("this output folder holds a run with a different schema or settings; "
@@ -358,7 +360,8 @@ def _run(W, client, source, schema, out_dir, llm, chunk, budget_tokens, sample, 
             tasks.append({"key": f"x{i // chunk}", "kind": "extract", "max_attempts": 4, "requires": requires,
                           "payload": {"schema": schema, "items": items, "llm": llm, "seed": seed,
                                       "max_chars": max_chars, "sim_noise": sim_noise, "frames": frames,
-                                      "batch": per_call, "parallel": parallel}})
+                                      "batch": per_call, "parallel": parallel, "terse": bool(terse),
+                                      "keep_raw": bool(keep_raw)}})
         meta = {"budget_tokens": budget_tokens - coordinator_tokens} if budget_tokens else {}
         last_job = client.submit("extract", tasks, meta)
         db.execute("BEGIN")
@@ -370,7 +373,7 @@ def _run(W, client, source, schema, out_dir, llm, chunk, budget_tokens, sample, 
 
     # ---- pass 3: join back. Every input row gets exactly one result row.
     agg = Aggregator(schema, metrics, time_field, text_field, id_field, gold)
-    writer, results = None, []
+    writer, results, raw_file = None, [], None
     names = [f["name"] for f in schema["fields"]]
     tokens = calls = tokens_in = tokens_out = alone = 0
     for (raw,) in db.execute("SELECT result FROM texts WHERE sampled=1 AND result IS NOT NULL"):
@@ -399,6 +402,11 @@ def _run(W, client, source, schema, out_dir, llm, chunk, budget_tokens, sample, 
                 res = json.loads(raw)
                 status = "ok" if res["ok"] else "invalid"
         row["status"] = status
+        if res and out_dir and (res.get("raw") is not None or res.get("raw_batch") is not None):
+            raw_file = raw_file or open(os.path.join(out_dir, "raw_replies.jsonl"), "w", encoding="utf-8")
+            raw_file.write(json.dumps({"id": rid, "status": status, "tokens_out": round(res.get("tokens_out", 0)),
+                                       "reply": res.get("raw"), "batch_reply": res.get("raw_batch")},
+                                      ensure_ascii=False) + "\n")
         row["duplicate_of"] = rep if rep and rep != rid else None
         row["problems"] = ("；".join(res["problems"]) if res and res["problems"]
                            else error if status == "failed" else None)
@@ -418,11 +426,14 @@ def _run(W, client, source, schema, out_dir, llm, chunk, budget_tokens, sample, 
            "coordinator_tokens_this_run": coordinator_tokens,
            "tokens_per_text": round(tokens / analysed, 1) if analysed else None,
            "tokens_in": tokens_in, "tokens_out": tokens_out, "batch": per_call, "parallel": parallel,
+           "terse": bool(terse),
            "asked_again_alone": alone, "seconds": round(time.time() - started, 1),
            "budget_tokens": budget_tokens, "sample": sample, "errors": errors}
     if sample and analysed:               # what the whole set would cost at this rate
         run["projected_tokens_full_run"] = int(run["tokens_per_text"] * unique_total)
     summary = agg.finish(run)
+    if raw_file:
+        raw_file.close()
     if writer:
         writer.close(summary)
     return results, summary

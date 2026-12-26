@@ -163,7 +163,7 @@ def cmd_extract(a):
             chunk=a.chunk, budget_tokens=a.budget, sample=a.sample, gold=gold, metrics=metrics,
             time_field=a.time_field, id_field=a.id_field, text_field=a.text_field, fresh=a.fresh,
             image_field=a.image_field, video_field=a.video_field, frames=a.frames,
-            batch=a.batch, parallel=a.parallel,
+            batch=a.batch, parallel=a.parallel, terse=a.terse, keep_raw=a.keep_raw,
             progress=lambda j: print("  ", j["counts"], file=sys.stderr))
     except X.InputError as e:
         sys.exit(str(e))
@@ -281,7 +281,7 @@ def cmd_doctor(a):
     print(f"  ffmpeg         {have('ffmpeg')}"
           + ("" if shutil.which("ffmpeg") else "  (only needed for pictures and video: pkg install ffmpeg)"))
     problems = []
-    if h["battery"] is None or h["temp"] is None:
+    if (h["battery"] is None or h["temp"] is None) and (shutil.which("getprop") or "com.termux" in sys.prefix):
         print("  WARNING        no battery level or temperature reading: this phone cannot protect "
               "itself from heat or a flat battery until Termux:API works")
     if a.expect_battery is not None and h["battery"] is not None and h["battery"] != a.expect_battery:
@@ -487,6 +487,9 @@ def main(argv=None):
                    help="texts per model call (default 1). More than 1 shares the field description between "
                         "texts and saves most of the tokens of short texts; compare the quality before relying on it")
     s.add_argument("--parallel", type=int, help="model calls in flight per task (default 4)")
+    s.add_argument("--terse", action="store_true", help="also ask the model for compact output (measure before relying on it)")
+    s.add_argument("--keep-raw", action="store_true",
+                   help="save what the model actually wrote to raw_replies.jsonl (replies that did not fit are always saved)")
     s.add_argument("--budget", type=int, help="stop when the job has used this many tokens")
     s.add_argument("--sample", type=int, help="analyse a random sample first, and project the full cost; "
                                               "label-sheet: how many rows to put in the sheet (default 200)")

@@ -55,9 +55,14 @@ class BatchOracle:
         content = messages[0]["content"]
         parts = re.findall(r'<content n="(\d+)">\n(.*?)\n</content>', content, re.S)
         tin = (len(system) + len(content)) // 2
+        # like a real model left to itself: indented, in a code block, with a remark after it,
+        # unless the prompt asks for compact output
+        dress = (lambda o: json.dumps(o, ensure_ascii=False, separators=(",", ":"))) if "紧凑" in system else \
+                (lambda o: "```json\n" + json.dumps(o, ensure_ascii=False, indent=2) + "\n```\n说明：以上是逐条分析的结果。")
+        self.systems = getattr(self, "systems", set()) | {system}
         if not parts:
             text = content.split("<content>\n", 1)[1].rsplit("\n</content>", 1)[0]
-            out = json.dumps(self.truth[text], ensure_ascii=False)
+            out = dress(self.truth[text])
             return {"text": out, "tokens_in": tin, "tokens_out": len(out) // 2}
         self.batches += 1
         answers = []
@@ -66,11 +71,30 @@ class BatchOracle:
             if self.worse and int(hashlib.sha256(text.encode()).hexdigest(), 16) % 1000 < self.worse * 1000:
                 a[self.field] = self.flip[a[self.field]]
             answers.append(a)
-        out = json.dumps(answers, ensure_ascii=False)
+        out = dress(answers)
         return {"text": out, "tokens_in": tin, "tokens_out": len(out) // 2}
 
 
 class TestExtractOnCluster(unittest.TestCase):
+    def test_compact_output_and_raw_replies_through_the_cluster(self):
+        rows, gold = generate(120, seed=9)
+        boxed = lambda text: text[:2000].replace("</content", "<\\/content")
+        oracle = BatchOracle({boxed(r["text"]): r["sim"] for r in rows if r["text"].strip()})
+        a, b = tempfile.mkdtemp(), tempfile.mkdtemp()
+        with SimCluster(2, llm=oracle, slots=2) as c:
+            kw = dict(llm="proxy", gold=gold, batch=8, timeout=300)
+            _, wordy = run_extraction(c.client, rows, MEDIA_SCHEMA, a, keep_raw=True, **kw)
+            _, terse = run_extraction(c.client, rows, MEDIA_SCHEMA, b, terse=True, **kw)
+            with self.assertRaises(InputError):                    # a differently worded request is a different experiment
+                run_extraction(c.client, rows, MEDIA_SCHEMA, a, terse=True, **kw)
+        self.assertEqual((wordy["accuracy"]["all_fields"], terse["accuracy"]["all_fields"]), (1.0, 1.0))
+        self.assertLess(terse["run"]["tokens_out"], 0.6 * wordy["run"]["tokens_out"])
+        self.assertEqual((wordy["run"]["terse"], terse["run"]["terse"]), (False, True))
+        raw = [json.loads(line) for line in open(os.path.join(a, "raw_replies.jsonl"), encoding="utf-8")]
+        self.assertGreater(len(raw), 10)                           # one whole reply per batch
+        self.assertTrue(all(r["batch_reply"].startswith("```json") for r in raw))
+        self.assertFalse(os.path.exists(os.path.join(b, "raw_replies.jsonl")))     # not kept unless asked
+
     def test_several_texts_per_call_same_answers_fewer_tokens(self):
         rows, gold = generate(900, seed=21)
         with SimCluster(3, chaos=0.4, slots=3, chaos_interval=0.4, seed=2) as c:
@@ -124,14 +148,22 @@ class TestExtractOnCluster(unittest.TestCase):
                 outs.append(subprocess.run([sys.executable, script, "--coordinator", c.url, "--out", os.path.join(d, f"w{worse}")],
                                            env=env, capture_output=True, text=True, cwd=d))
         fine, bad = outs
+        with SimCluster(2, llm=BatchOracle(truth), slots=2) as c:  # the same script, comparing a request for compact output
+            env = dict(os.environ, DROIDHIVE_TOKEN=c.token, PYTHONPATH=ROOT, PYTHONIOENCODING="utf-8")
+            terse = subprocess.run([sys.executable, script, "--coordinator", c.url, "--out", os.path.join(d, "t"),
+                                    "--base-batch", "8", "--batch", "8", "--terse"], env=env, capture_output=True, text=True, cwd=d)
+        self.assertEqual(terse.returncode, 0, terse.stderr[-600:] + terse.stdout[-300:])
+        self.assertIn("一次 8 条·紧凑", terse.stdout)
+        self.assertIn("输出", terse.stdout.split("token 节省")[1].splitlines()[0])
+        self.assertEqual(sorted(os.listdir(os.path.join(d, "t"))), ["real_check_batch8", "real_check_batch8_terse"])
         self.assertEqual(fine.returncode, 0, fine.stderr[-600:] + fine.stdout[-300:])
         self.assertIn("token 节省", fine.stdout)
         self.assertIn("质量没有可以分辨的下降", fine.stdout)
         self.assertIn("差别在偶然范围内", fine.stdout)
         self.assertEqual(bad.returncode, 1, bad.stdout[-600:])
-        self.assertIn("批量明显更差", bad.stdout)
-        self.assertIn("先不要用批量", bad.stdout)
-        self.assertIn("sentiment", bad.stdout.split("先不要用批量")[1])
+        self.assertIn("后者明显更差", bad.stdout)
+        self.assertIn("先不要用“一次 8 条”", bad.stdout)
+        self.assertIn("sentiment", bad.stdout.split("先不要用")[1])
 
     def test_every_row_accounted_for_while_phones_keep_dying(self):
         rows, gold = generate(1500, seed=11)

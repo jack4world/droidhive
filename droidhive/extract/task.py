@@ -17,7 +17,7 @@ REPAIR = "你的输出不符合要求：{problems}。请只输出修正后的 JS
 
 
 def extract_one(llm, schema, item, system=None, meta=None, max_chars=2000, max_tokens=400,
-                images=None, note=""):
+                images=None, note="", keep_raw=False):
     """-> {fields, ok, problems, tokens, calls}
     images: content parts from media.prepare(); they go in front of the text."""
     system = system or system_prompt(schema)
@@ -30,6 +30,7 @@ def extract_one(llm, schema, item, system=None, meta=None, max_chars=2000, max_t
         tin, tout = tin + r.get("tokens_in", 0), tout + r.get("tokens_out", 0)
         tokens = tin + tout
         calls += 1
+        raw = r.get("text", "")
         got, problems = normalize(schema, parse_json_object(r.get("text", "")))
         if fields is None:
             fields = got
@@ -41,11 +42,14 @@ def extract_one(llm, schema, item, system=None, meta=None, max_chars=2000, max_t
             messages = messages + [
                 {"role": "assistant", "content": r.get("text", "") or "(空)"},
                 {"role": "user", "content": REPAIR.format(problems="；".join(problems)[:500])}]
-    return {"fields": fields, "ok": not problems, "problems": problems, "tokens": tokens, "calls": calls,
-            "tokens_in": tin, "tokens_out": tout}
+    out = {"fields": fields, "ok": not problems, "problems": problems, "tokens": tokens, "calls": calls,
+           "tokens_in": tin, "tokens_out": tout}
+    if keep_raw or problems:          # what the model actually wrote: to see why an answer did not fit, or how long it is
+        out["raw"] = raw[:3000]
+    return out
 
 
-def extract_batch(llm, schema, items, system=None, batch_system=None, metas=None, max_chars=2000):
+def extract_batch(llm, schema, items, system=None, batch_system=None, metas=None, max_chars=2000, keep_raw=False):
     """Several texts in one model call. -> {item id: result}
 
     The description of the fields is sent once for the whole batch instead of once per text,
@@ -67,7 +71,7 @@ def extract_batch(llm, schema, items, system=None, batch_system=None, metas=None
     for n, (item, m) in enumerate(zip(items, metas), 1):
         fields, problems = normalize(schema, answers.get(n))
         if problems:                               # not answered properly in the batch: ask for this one alone
-            one = extract_one(llm, schema, item, system, m, max_chars)
+            one = extract_one(llm, schema, item, system, m, max_chars, keep_raw=keep_raw)
             one["tokens_in"] += share_in
             one["tokens_out"] += share_out
             one["tokens"] = one["tokens_in"] + one["tokens_out"]
@@ -77,6 +81,8 @@ def extract_batch(llm, schema, items, system=None, batch_system=None, metas=None
         else:
             out[item["id"]] = {"fields": fields, "ok": True, "problems": [], "tokens": share_in + share_out,
                                "tokens_in": share_in, "tokens_out": share_out, "calls": 1.0 / len(items)}
+    if keep_raw:                      # the whole reply, once, with the first text of the batch
+        out[items[0]["id"]]["raw_batch"] = r.get("text", "")[:12000]
     return out
 
 
@@ -84,9 +90,11 @@ def extract_batch(llm, schema, items, system=None, batch_system=None, metas=None
 def run_extract(ctx, p):
     """payload: {schema, items: [{id, text, media?: {image?, video?}, sim?}], llm, seed?,
     max_chars?, sim_noise?, frames?, image_side?, frame_side?,
-    batch?: texts per model call (default 1), parallel?: model calls in flight (default 1)}"""
+    batch?: texts per model call (default 1), parallel?: model calls in flight (default 1),
+    terse?: ask for compact output, keep_raw?: keep what the model wrote}"""
     schema, llm_kind = p["schema"], p.get("llm", "proxy")
-    system, batch_system = system_prompt(schema), batch_system_prompt(schema)
+    terse, keep_raw = bool(p.get("terse")), bool(p.get("keep_raw"))
+    system, batch_system = system_prompt(schema, terse), batch_system_prompt(schema, terse)
     llm = ctx.llm(llm_kind)
     size = max(1, min(int(p.get("batch", 1)), 50))
     lanes = max(1, min(int(p.get("parallel", 1)), 16))
@@ -114,10 +122,12 @@ def run_extract(ctx, p):
                 # This one file is unusable. Say so and go on: the row is reported as failed
                 # with the reason, and a later run tries it again.
                 return {item["id"]: {"error": "媒体读取失败：" + str(e)[:200]}}
-        return {item["id"]: extract_one(llm, schema, item, system, sim_meta(item), max_chars, images=images, note=note)}
+        return {item["id"]: extract_one(llm, schema, item, system, sim_meta(item), max_chars, images=images, note=note,
+                                        keep_raw=keep_raw)}
 
     def several(items):
-        return extract_batch(llm, schema, items, system, batch_system, [sim_meta(it) for it in items], max_chars)
+        return extract_batch(llm, schema, items, system, batch_system, [sim_meta(it) for it in items], max_chars,
+                             keep_raw=keep_raw)
 
     # What is left to do, as units of work: texts go `size` to a call, anything with a picture or video goes alone.
     todo = [it for it in p["items"] if it["id"] not in done]

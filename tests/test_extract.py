@@ -258,6 +258,26 @@ class TestSeveralTextsPerCall(unittest.TestCase):
         still_bad = extract_batch(Script([[dict(GOOD, n=1)], "不", "还是不"]), SCHEMA, self.ITEMS[:2])
         self.assertEqual((still_bad["i0"]["ok"], still_bad["i1"]["ok"]), (True, False))        # the bar is the same as alone
 
+    def test_compact_output_can_be_asked_for_and_raw_replies_kept(self):
+        from droidhive.extract.task import extract_batch
+        plain, terse = S.system_prompt(SCHEMA), S.system_prompt(SCHEMA, terse=True)
+        self.assertEqual(terse, plain + "\n" + S.TERSE)
+        self.assertIn(S.TERSE, S.batch_system_prompt(SCHEMA, terse=True))
+        self.assertNotIn("紧凑", S.batch_system_prompt(SCHEMA))
+        wordy = "```json\n" + json.dumps(GOOD, ensure_ascii=False, indent=2) + "\n```\n说明：这条内容是教程。"
+        quiet = extract_one(Script([wordy]), SCHEMA, {"text": "x"})
+        self.assertTrue(quiet["ok"])
+        self.assertNotIn("raw", quiet)                                   # a good answer is not kept unless asked
+        self.assertEqual(extract_one(Script([wordy]), SCHEMA, {"text": "x"}, keep_raw=True)["raw"], wordy)
+        bad = extract_one(Script(["我觉得这是教程", "还是教程"]), SCHEMA, {"text": "x"})
+        self.assertEqual((bad["ok"], bad["raw"]), (False, "还是教程"))    # one that did not fit always is, to see why
+        reply = json.dumps([dict(GOOD, n=1), dict(GOOD, n=2)], ensure_ascii=False)
+        out = extract_batch(Script([reply]), SCHEMA, self.ITEMS[:2], keep_raw=True)
+        self.assertEqual((out["i0"]["raw_batch"], "raw_batch" in out["i1"]), (reply, False))
+        seen = Script([GOOD] * 5)
+        run_extract(Ctx(seen), {"schema": SCHEMA, "llm": "proxy", "terse": True, "items": self.ITEMS})
+        self.assertTrue(all(S.TERSE in system for system, _ in seen.calls))
+
     def test_in_the_task_with_resume_budget_and_several_calls_in_flight(self):
         P = {"schema": SCHEMA, "llm": "proxy", "batch": 2, "items": [{"id": f"i{k}", "text": f"t{k}"} for k in range(5)]}
         pair = [dict(GOOD, n=1), dict(GOOD, n=2)]

@@ -1,14 +1,18 @@
-"""Does asking about several texts in one model call cost quality? Measure it on labelled data.
+"""Does a cheaper way of asking cost quality? Measure it on labelled data.
 
     python bench/realtext/ab.py --coordinator http://127.0.0.1:8787
     python bench/realtext/ab.py --coordinator http://127.0.0.1:8787 --batch 16 --sample real_sample
+    python bench/realtext/ab.py --coordinator http://127.0.0.1:8787 --base-batch 8 --batch 8 --terse
 
-Runs the same labelled reviews twice through your coordinator and model: one text per call
-(into <sample>/../real_check, reused if it is already there, so it costs nothing a second
-time) and --batch texts per call (into real_check_batch<N>). Prints tokens, time and the
-agreement with the labels for both, then compares them row by row: a field counts as worse
-only if the rows where batching lost outnumber the rows where it won by more than chance
-would explain (two-sided sign test, p < 0.05).
+Runs the same labelled reviews through your coordinator and model in two ways and compares
+them. By default: one text per call against --batch texts per call. --base-batch changes
+the first way, --terse adds the request for compact output to the second. Each way keeps
+its results in its own folder next to the sample (real_check, real_check_batch8,
+real_check_batch8_terse, ...), so a way that has been run before costs nothing again.
+
+Prints tokens and the agreement with the labels for both, then compares them row by row:
+a field counts as worse only if the rows where the second way lost outnumber the rows where
+it won by more than chance would explain (two-sided sign test, p < 0.05).
 
 Needs the sample from get_sample.py, a coordinator with a model, and one worker.
 """
@@ -35,7 +39,9 @@ def main():
     p.add_argument("--coordinator", default=os.environ.get("DROIDHIVE_URL", "http://127.0.0.1:8787"))
     p.add_argument("--sample", default="real_sample", help="folder written by get_sample.py")
     p.add_argument("--schema", default=os.path.join(here, "review_schema.json"))
-    p.add_argument("--batch", type=int, default=8)
+    p.add_argument("--batch", type=int, default=8, help="texts per call in the second way")
+    p.add_argument("--base-batch", type=int, default=1, help="texts per call in the first way")
+    p.add_argument("--terse", action="store_true", help="the second way also asks for compact output")
     p.add_argument("--out", default=None, help="where the two result folders go (default: next to the sample)")
     a = p.parse_args()
     token = os.environ.get("DROIDHIVE_TOKEN")
@@ -48,11 +54,18 @@ def main():
     gold = load_gold(gold_path, schema)
     truth = {g["id"]: g["fields"] for g in gold}
     client, runs = Client(a.coordinator, token), {}
-    for label, batch, folder in (("一次一条", 1, "real_check"), (f"一次 {a.batch} 条", a.batch, f"real_check_batch{a.batch}")):
+    def way(batch, terse):
+        label = ("一次一条" if batch == 1 else f"一次 {batch} 条") + ("·紧凑" if terse else "")
+        folder = "real_check" + (f"_batch{batch}" if batch > 1 else "") + ("_terse" if terse else "")
+        return label, batch, terse, folder
+    ways = [way(a.base_batch, False), way(a.batch, a.terse)]
+    if ways[0] == ways[1]:
+        sys.exit("两种方式是一样的：用 --batch、--base-batch 或 --terse 让它们不同")
+    for label, batch, terse, folder in ways:
         out = os.path.join(base, folder)
         print(f"{label} → {out}", file=sys.stderr)
         try:
-            _, summary = run_stream(client, lambda: iter_rows(texts), schema, out, gold=gold, batch=batch)
+            _, summary = run_stream(client, lambda: iter_rows(texts), schema, out, gold=gold, batch=batch, terse=terse)
         except HiveError as e:
             sys.exit(f"协调器 {a.coordinator} 出错：{e}")
         with open(os.path.join(out, "results.jsonl"), encoding="utf-8") as f:
@@ -71,8 +84,10 @@ def main():
         print(f"{what:<14}{get(sa):>14,}{get(sb):>14,}")
     if not sa["run"]["tokens_in"]:
         print("（“一次一条”那一栏是更早的版本跑出来的，没有分开记录输入和输出）")
-    saving = 1 - sb["run"]["tokens"] / sa["run"]["tokens"] if sa["run"]["tokens"] else 0.0
-    print(f"\ntoken 节省：{saving:.1%}")
+    less = lambda key: 1 - sb["run"][key] / sa["run"][key] if sa["run"].get(key) else 0.0
+    saving = less("tokens")
+    print(f"\ntoken 节省：{saving:.1%}" + (f"（输入 {less('tokens_in'):.1%}，输出 {less('tokens_out'):.1%}）"
+                                           if sa["run"].get("tokens_in") else ""))
 
     worse = []
     print(f"\n与标签一致（{len(truth)} 条有标签）：")
@@ -85,19 +100,20 @@ def main():
         same = sum(ra[i].get(f) == rb[i].get(f) for i in ids)
         la, ha = wilson(len(right_a), len(ids))
         lb, hb = wilson(len(right_b), len(ids))
-        verdict = "差别在偶然范围内" if pval >= 0.05 else ("批量明显更差" if lost > won else "批量明显更好")
+        verdict = "差别在偶然范围内" if pval >= 0.05 else ("后者明显更差" if lost > won else "后者明显更好")
         if pval < 0.05 and lost > won:
             worse.append(f)
         print(f"  {f}: {name_a} {len(right_a) / len(ids):.1%}（{la:.1%}–{ha:.1%}），{name_b} {len(right_b) / len(ids):.1%}（{lb:.1%}–{hb:.1%}）")
-        print(f"      逐条对比：批量答对而单条答错 {won} 条，反过来 {lost} 条，p = {pval:.2f} → {verdict}；两种方式答案相同的占 {same / len(ids):.1%}")
+        print(f"      逐条对比：后者答对而前者答错 {won} 条，反过来 {lost} 条，p = {pval:.2f} → {verdict}；两种方式答案相同的占 {same / len(ids):.1%}")
     failed = sb["status"].get("failed", 0) > sa["status"].get("failed", 0)
     print()
     if worse or failed:
-        print("结论：先不要用批量。" + (f"这些字段明显变差：{'、'.join(worse)}。" if worse else "") + ("批量方式有更多行没有结果。" if failed else ""))
-    elif saving < 0.2:
-        print(f"结论：质量没有明显变化，但只省了 {saving:.0%} 的 token，不值得多一层复杂度。")
+        print(f"结论：先不要用“{name_b}”。" + (f"这些字段明显变差：{'、'.join(worse)}。" if worse else "")
+              + ("它有更多行没有结果。" if failed else ""))
+    elif saving < 0.1:
+        print(f"结论：质量没有明显变化，但“{name_b}”只省了 {saving:.0%} 的 token，不值得多一层复杂度。")
     else:
-        print(f"结论：在这份样本上，一次 {a.batch} 条省了 {saving:.0%} 的 token，质量没有可以分辨的下降。"
+        print(f"结论：在这份样本上，“{name_b}”比“{name_a}”省了 {saving:.0%} 的 token，质量没有可以分辨的下降。"
               f"样本只有 {len(truth)} 条，小的差别是看不出来的；换到你自己的数据上请再量一次。")
     sys.exit(1 if worse or failed else 0)
 
