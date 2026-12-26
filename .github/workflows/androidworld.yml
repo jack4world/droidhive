@@ -1,0 +1,103 @@
+# DroidHive's phone agent on the AndroidWorld benchmark (see bench/androidworld/agent.py).
+#
+# A push that touches the benchmark code runs the smoke check only: no model, no secret.
+# A real run is started by hand (Actions -> androidworld -> Run workflow) and needs the
+# repository secret ANTHROPIC_API_KEY; the key is handed to that one step only.
+name: androidworld
+on:
+  workflow_dispatch:
+    inputs:
+      tasks:
+        description: "smoke (no model) | pilot (15 tasks spread over all apps) | all (116) | task names, comma-separated"
+        default: pilot
+      model:
+        description: "model name"
+        default: claude-haiku-5-5
+      shards:
+        description: "emulators in parallel (4 for all)"
+        default: "1"
+      budget:
+        description: "tokens per emulator after which no new task is started (0 = no limit)"
+        default: "3000000"
+  push:
+    branches: [main]
+    paths: ["bench/androidworld/**", ".github/workflows/androidworld.yml"]
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      shards: ${{ steps.p.outputs.shards }}
+    steps:
+      - id: p
+        run: |
+          n="${{ github.event_name == 'workflow_dispatch' && inputs.shards || '1' }}"
+          python3 -c "import json; print('shards=' + json.dumps(list(range(max(1, min(8, int('$n')))))))" >> "$GITHUB_OUTPUT"
+  run:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.plan.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install AndroidWorld (pinned) and ffmpeg
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends ffmpeg
+          git clone -q https://github.com/google-research/android_world.git "$HOME/android_world"
+          cd "$HOME/android_world" && git checkout -q "$AW_PIN"
+          pip install -q -r requirements.txt
+          python setup.py -q install
+          python -c "import android_world, android_env; print('android_world installed')"
+        env:
+          AW_PIN: 55ddaf5edc6f6c25673aed343907d5b9dca66f84
+      - name: Enable KVM for the emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Boot the benchmark's emulator (Pixel 6, Android 13) and run
+        uses: reactivecircus/android-emulator-runner@v2
+        env:
+          DH_AW_TASKS: ${{ github.event_name == 'workflow_dispatch' && inputs.tasks || 'smoke' }}
+          DH_AW_SHARD: ${{ matrix.shard }}
+          DH_AW_SHARDS: ${{ github.event_name == 'workflow_dispatch' && inputs.shards || '1' }}
+          DH_AW_BUDGET: ${{ github.event_name == 'workflow_dispatch' && inputs.budget || '0' }}
+          DH_AW_OUT: ${{ github.workspace }}/androidworld_out
+          DROIDHIVE_LLM: anthropic
+          DROIDHIVE_MODEL: ${{ github.event_name == 'workflow_dispatch' && inputs.model || '' }}
+          # the key: only for a run started by hand, and never for the smoke check
+          ANTHROPIC_API_KEY: ${{ github.event_name == 'workflow_dispatch' && inputs.tasks != 'smoke' && secrets.ANTHROPIC_API_KEY || '' }}
+        with:
+          api-level: 33
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          cores: 4
+          ram-size: 4096M
+          heap-size: 512M
+          disk-size: 8G
+          disable-animations: false
+          emulator-options: -no-snapshot -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -grpc 8554
+          script: bash bench/androidworld/ci.sh
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: androidworld-${{ matrix.shard }}
+          path: androidworld_out/results-*.json
+          if-no-files-found: ignore
+  report:
+    needs: run
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: results
+      - run: python3 bench/androidworld/report.py results | tee -a "$GITHUB_STEP_SUMMARY"

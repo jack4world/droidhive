@@ -38,7 +38,7 @@ RISKY = ("支付", "付款", "转账", "汇款", "下单", "提交订单", "立�
          "借款", "还款", "注销账号", "注销帐号", "删除账号", "解除绑定", "授权并登录", "确认授权",
          # shopping apps: other names for "this places an order" or "this releases the money"
          "结算", "抢购", "立即抢", "马上抢", "拍下", "先用后付", "免密", "确认收货", "出价", "开通",
-         "pay", "purchase", "buy now", "place order", "checkout", "check out", "transfer", "send money",
+         "pay", "payment", "purchase", "buy now", "place order", "checkout", "check out", "transfer", "send money",
          "top up", "subscribe", "delete account", "authorize", "authorise",
          # ...and things that cannot be undone
          "恢复出厂", "清除所有数据", "清除全部数据", "清空", "抹掉", "格式化", "重置", "删除", "卸载", "移除账号", "退出登录",
@@ -291,9 +291,25 @@ def devices(adb="adb"):
     return [line.split()[0] for line in out.splitlines()[1:] if line.strip().endswith("\tdevice")]
 
 
+_WORDS = {}
+
+
+def _hit(word, text):
+    """Is `word` in `text` (both lower case)? Chinese has no word boundaries, so anywhere counts.
+    An English word must stand as a word, with its plain endings: "delete" is in "Delete all" and
+    in "deleted", but "format" is not in "Information", nor "wipe" in "Swipe", nor "erase" in
+    "Eraser"."""
+    if not word.isascii():
+        return word in text
+    rx = _WORDS.get(word)
+    if rx is None:
+        rx = _WORDS[word] = re.compile(r"(?<![a-z])" + re.escape(word) + r"(?:s|d|ed|ing)?(?![a-z])")
+    return rx.search(text) is not None
+
+
 def _matches(text, words):
     t = text.casefold()
-    return next((w for w in words if w in t), None)
+    return next((w for w in words if _hit(w, t)), None)
 
 
 class Guard:
@@ -425,76 +441,108 @@ def perform(phone, guard, screen, act):
     raise Refused(f"不认识的动作 {kind!r}")
 
 
-def operate(phone, decide, goal, apps, max_steps=25, gap=1.0, start=None, on_step=None, should_stop=None,
-            read_only=False, trace=False, deny=None):
-    """Run one goal on one phone.
+class Run:
+    """One goal on one phone, taken one step at a time. operate() runs it to its end; whoever
+    has to keep the pace (a benchmark that counts the steps itself) calls step().
 
     decide(goal, screen, history) -> action dict (or None when the reply could not be read).
     start: an app to open first, from its front page (not wherever it was left last time).
     trace: also keep, with every step, the screen as the model was shown it.
     deny: more words whose buttons must not be tapped in this task (it can add limits, never lift one).
-    -> {status, result, steps: [{n, app, action, note, seen?, reply?}], inputs}
-       status: done | gave_up | needs_person | out_of_steps | cancelled
+    status: done | gave_up | needs_person | out_of_steps | cancelled
     """
-    guard = Guard(apps, read_only, deny)
-    max_steps = max(1, min(int(max_steps), MAX_STEPS))
-    gap = max(MIN_GAP, float(gap))
-    steps, status, result = [], "out_of_steps", None
 
-    def note(screen, action, text, **more):
-        step = {"n": len(steps) + 1, "app": screen.package if screen else "", "action": action, "note": text}
-        if trace and screen:
+    def __init__(self, phone, decide, goal, apps, max_steps=25, gap=1.0, start=None, on_step=None,
+                 read_only=False, trace=False, deny=None):
+        self.phone, self.decide, self.goal, self.start = phone, decide, goal, start
+        self.on_step, self.trace = on_step, trace
+        self.guard = Guard(apps, read_only, deny)
+        self.max_steps = max(1, min(int(max_steps), MAX_STEPS))
+        self.gap = max(MIN_GAP, float(gap))
+        self.steps, self.status, self.result = [], "out_of_steps", None
+        self.finished, self.begun = False, False
+        self.acted = None                             # (what the screen was, the action taken on it)
+
+    def note(self, screen, action, text, **more):
+        step = {"n": len(self.steps) + 1, "app": screen.package if screen else "", "action": action, "note": text}
+        if self.trace and screen:
             step["seen"] = screen.describe()[:4000]
-        steps.append(dict(step, **more))
-        if on_step:
-            on_step(steps)
+        self.steps.append(dict(step, **more))
+        if self.on_step:
+            self.on_step(self.steps)
 
-    phone.wake()
-    if start:
-        guard.check_open(start)
-        phone.open(start, fresh=True)
-        note(None, {"action": "open", "app": start}, f"打开 {start}")
-        time.sleep(gap)
-    acted = None                                      # (what the screen was, the action taken on it)
-    while len(steps) < max_steps:
-        if should_stop and should_stop():
-            status = "cancelled"
-            break
-        screen = phone.screen()
-        if acted and acted[0] == (screen.package, screen.text()):
+    def begin(self):
+        self.begun = True
+        self.phone.wake()
+        if self.start:
+            self.guard.check_open(self.start)
+            self.phone.open(self.start, fresh=True)
+            self.note(None, {"action": "open", "app": self.start}, f"打开 {self.start}")
+            time.sleep(self.gap)
+
+    def step(self):
+        """Look at the screen, and take at most one action. -> True when the run is over."""
+        if not self.begun:
+            self.begin()
+        if self.finished or len(self.steps) >= self.max_steps:
+            self.finished = True
+            return True
+        screen = self.phone.screen()
+        if self.acted and self.acted[0] == (screen.package, screen.text()):
             # said in the record, where the model reads it: otherwise it repeats the same move
-            steps[-1]["note"] += "（界面没有变化" + ("，这个方向可能已经到头了" if acted[1] == "swipe" else "") + "）"
-        acted = None
-        why = guard.stop_reason(screen)
+            self.steps[-1]["note"] += "（界面没有变化" + ("，这个方向可能已经到头了" if self.acted[1] == "swipe" else "") + "）"
+        self.acted = None
+        why = self.guard.stop_reason(screen)
         if why:
-            status, result = "needs_person", why
-            note(screen, None, "停下：" + why)
-            break
-        act = decide(goal, screen, steps)
+            self.status, self.result, self.finished = "needs_person", why, True
+            self.note(screen, None, "停下：" + why)
+            return True
+        act = self.decide(self.goal, screen, self.steps)
         if not act:
-            reply = str(getattr(decide, "last_reply", "") or "")[:300]
-            note(screen, None, "模型的回复不是一个动作", **({"reply": reply} if reply else {}))
-            continue
+            reply = str(getattr(self.decide, "last_reply", "") or "")[:300]
+            self.note(screen, None, "模型的回复不是一个动作", **({"reply": reply} if reply else {}))
+            return self._over()
         kind = act.get("action")
         if kind == "done":
-            status, result = "done", act.get("result")
-            note(screen, act, "完成")
-            break
+            self.status, self.result, self.finished = "done", act.get("result"), True
+            self.note(screen, act, "完成")
+            return True
         if kind == "give_up":
-            status, result = "gave_up", str(act.get("reason", ""))[:500]
-            note(screen, act, "放弃")
-            break
+            self.status, self.result, self.finished = "gave_up", str(act.get("reason", ""))[:500], True
+            self.note(screen, act, "放弃")
+            return True
         try:
-            text = perform(phone, guard, screen, act)
+            text = perform(self.phone, self.guard, screen, act)
             if kind in ("tap", "swipe", "back", "type"):
-                acted = ((screen.package, screen.text()), kind)
+                self.acted = ((screen.package, screen.text()), kind)
         except Refused as e:
             text = "没有执行：" + str(e)
             if kind == "type":                   # what was not typed (a password, say) is not kept either
                 act = dict(act, text="（没有输入，内容不记录）")
-        note(screen, act, text)
-        time.sleep(gap)
-    return {"status": status, "result": result, "steps": steps, "inputs": len(phone.log)}
+        self.note(screen, act, text)
+        time.sleep(self.gap)
+        return self._over()
+
+    def _over(self):
+        self.finished = len(self.steps) >= self.max_steps
+        return self.finished
+
+    def outcome(self):
+        """-> {status, result, steps: [{n, app, action, note, seen?, reply?}], inputs}"""
+        return {"status": self.status, "result": self.result, "steps": self.steps, "inputs": len(self.phone.log)}
+
+
+def operate(phone, decide, goal, apps, max_steps=25, gap=1.0, start=None, on_step=None, should_stop=None,
+            read_only=False, trace=False, deny=None):
+    """Run one goal on one phone to its end (see Run). should_stop() -> True cancels it between steps."""
+    run = Run(phone, decide, goal, apps, max_steps, gap, start, on_step, read_only, trace, deny)
+    run.begin()
+    while not run.finished and len(run.steps) < run.max_steps:
+        if should_stop and should_stop():
+            run.status = "cancelled"
+            break
+        run.step()
+    return run.outcome()
 
 
 def llm_decider(llm, meta=None):

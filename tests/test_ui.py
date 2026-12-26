@@ -268,6 +268,27 @@ class TestOnThePretendPhone(unittest.TestCase):
         self.assertIn("shop/cart", state["visited"])                                 # the rest of the task went on
         self.assertEqual(out["status"], "done")
 
+    def test_english_words_are_matched_as_words(self):
+        """Found before running an English benchmark: as plain substrings, "format" refused
+        "Information", "wipe" refused "Swipe", and "erase" refused the drawing app's "Eraser"."""
+        def refused(label):
+            e = ui.Element()
+            e.text, e.desc, e.toggle = label, "", False
+            try:
+                ui.Guard([SHOP]).check_tap(e)
+                return False
+            except ui.Refused:
+                return True
+        for label in ("App information", "Swipe to continue", "Eraser", "Presets", "Display", "Unsubscribed senders",
+                      "Transferable skills", "Blog outline"):
+            self.assertFalse(refused(label), label)
+        for label in ("Delete", "DELETE ALL", "Deleted items: delete forever", "Erase all data (factory reset)", "Reset settings",
+                      "Pay now", "Make a payment", "Buy now", "Check out", "Uninstalling…", "Sign out", "Wipe device",
+                      "Format SD card", "Subscribe", "Authorize app", "Transfer $20"):
+            self.assertTrue(refused(label), label)
+        self.assertEqual(ui._matches("请完成安全验证后继续", ui.NEEDS_PERSON), "安全验证")    # Chinese: anywhere in the text
+        self.assertEqual(ui._matches("Please verify you are human", ui.NEEDS_PERSON), "verify you are human")
+
     def test_names_for_placing_an_order_in_shopping_apps_are_refused(self):
         for label in ("去结算(3)", "立即抢购", "先用后付 0元下单", "确认收货", "马上抢", "拍下宝贝", "免密支付已开启", "我要出价"):
             e = ui.Element()
