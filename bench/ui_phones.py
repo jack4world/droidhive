@@ -43,7 +43,7 @@ def pick_entry(phone):
 
 def show(name, out):
     for s in out.get("steps", []):
-        print(f"    {s['n']:>2}. {s['note']}")
+        print(f"    {s['n']:>2}. {s['note']}" + (f"  ← 模型写的是：{s['reply'][:160]!r}" if s.get("reply") else ""))
     print(f"    状态：{out['status']}")
 
 
@@ -110,8 +110,10 @@ def main():
             for name in entries:
                 t0 = time.time()
                 job = c.client.wait(c.client.ui(GOAL, [SETTINGS], start=SETTINGS, phone=name, read_only=True, max_steps=20,
-                                                budget_tokens=150000), timeout=600)
+                                                budget_tokens=150000, trace=True), timeout=600)
                 out = (job.get("outputs") or {}).get("ui") or {"status": job["state"], "steps": [], "result": job.get("errors")}
+                with open(f"phone-ui-trace-{name}.json", "w", encoding="utf-8") as f:   # what the model saw at every step
+                    json.dump(out, f, ensure_ascii=False, indent=1)
                 truth = phones[name][1].get("android", "")
                 said = json.dumps(out["result"], ensure_ascii=False) if not isinstance(out["result"], str) else out["result"]
                 right = out["status"] == "done" and bool(truth) and truth in str(said)

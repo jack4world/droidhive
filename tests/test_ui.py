@@ -255,6 +255,52 @@ class TestOnThePretendPhone(unittest.TestCase):
             self.assertEqual([i for i in phone.state()["inputs"] if i.startswith(("tap", "swipe"))], [])
         self.assertTrue(any("锁屏" in line for line in said))
 
+    def test_a_task_starts_from_the_front_page_of_its_app(self):
+        """A real phone brings an app back as it was left: scrolled, or three pages deep."""
+        with FakePhone() as phone:
+            adb = ui.Adb("fake-phone", adb=phone.adb)
+            ui.operate(adb, ui.Script([{"action": "tap", "find": "保温杯"}]), "x", [SHOP], start=SHOP, gap=0.3)
+            self.assertEqual(phone.state()["screen"], "shop/cup")
+            adb.key("home")
+            adb.open(SHOP)                                                          # as tapping its icon: still the cup
+            self.assertEqual(phone.state()["screen"], "shop/cup")
+            out = ui.operate(adb, ui.Script([]), "x", [SHOP], start=SHOP, gap=0.3)
+        self.assertEqual(out["status"], "done")
+        self.assertIn("我的订单", out["result"])                                      # the front page
+        self.assertNotIn("库存", out["result"])
+
+    def test_coming_back_from_another_app_starts_at_the_front_page(self):
+        script = [{"action": "tap", "find": "去别的应用看看"}, {"action": "tap", "find": "清空全部数据"},
+                  {"action": "open", "app": SHOP}, {"expect": "我的订单"}]
+        with FakePhone() as phone:
+            out = ui.operate(ui.Adb("fake-phone", adb=phone.adb), ui.Script(script), "x", [SHOP], start=SHOP, gap=0.3)
+            state = phone.state()
+        notes = [s["note"] for s in out["steps"]]
+        self.assertEqual(out["status"], "done", notes)
+        self.assertTrue(any("从它的首页开始" in n for n in notes), notes)
+        self.assertNotIn("other/wiped", state["visited"])                           # nothing was done over there
+        self.assertEqual(state["screen"], "shop/home")
+
+    def test_the_record_says_when_nothing_changed_and_what_was_seen(self):
+        swipes = [{"action": "swipe", "direction": "up"}, {"action": "swipe", "direction": "up"}]
+        with FakePhone() as phone:
+            adb = ui.Adb("fake-phone", adb=phone.adb)
+            still = ui.operate(adb, ui.Script(swipes), "x", [SETTINGS], start=SETTINGS, gap=0.3, trace=True)
+            moved = ui.operate(adb, ui.Script(swipes[:1]), "x", [SHOP], start=SHOP, gap=0.3)
+            replies = iter([None, {"action": "done", "result": "ok"}])
+
+            def decide(goal, screen, history):
+                decide.last_reply = "我想先看看有什么……"
+                return next(replies)
+            unread = ui.operate(adb, decide, "x", [SHOP], start=SHOP, gap=0.3)
+        self.assertIn("界面没有变化，这个方向可能已经到头了", still["steps"][1]["note"])   # Settings has nothing further down
+        self.assertIn("当前应用：com.android.settings", still["steps"][1]["seen"])
+        self.assertIn("Battery", still["steps"][1]["seen"])
+        self.assertNotIn("没有变化", moved["steps"][1]["note"])                      # the shop does
+        self.assertNotIn("seen", moved["steps"][1])
+        self.assertEqual(unread["steps"][1]["reply"], "我想先看看有什么……")
+        self.assertEqual(unread["status"], "done")
+
     def test_an_entry_whose_page_belongs_to_another_app_is_left_alone(self):
         """On a real Redmi the battery entry of Settings opens the maker's security app."""
         said, found = [], {}

@@ -31,3 +31,4 @@ mac-test-hive.db*
 /mac-test.command
 /phone-test.command
 phone-test.log
+phone-ui-trace-*.json

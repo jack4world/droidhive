@@ -139,12 +139,22 @@ Caused by: android.os.RemoteException: Remote stack trace:
 """
 
 
-def _open(state, package):
+def _leave(state):
+    """The app in front keeps its place (page, way back, scroll position) for when it is opened again."""
+    if state.get("task"):
+        state.setdefault("tasks", {})[state["task"]] = {k: state[k] for k in ("screen", "stack", "scrolled")}
+
+
+def _open(state, package, clear=False):
+    """Tapping an app's icon brings it back as it was left; clear=True starts it from its front page."""
     if state.get("locked"):                            # the app starts behind the lock screen
         return
     state["inputs"].append(f"open {package}")
-    state["stack"], state["screen"], state["scrolled"], state["focus"] = [], HOME[package], False, None
-    state["visited"].append(HOME[package])
+    _leave(state)
+    kept = None if clear else state.setdefault("tasks", {}).get(package)
+    state.update(kept or {"screen": HOME[package], "stack": [], "scrolled": False})
+    state["task"], state["focus"] = package, None
+    state["visited"].append(state["screen"])
 
 
 def _shell(state, command):
@@ -170,7 +180,7 @@ def _shell(state, command):
         return (f"priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=false\n{package}/.Main\n"
                 if package in HOME else "No activity found\n")
     if args[:2] == ["am", "start"]:
-        _open(state, args[args.index("-n") + 1].split("/")[0])
+        _open(state, args[args.index("-n") + 1].split("/")[0], clear="--activity-clear-task" in args)
         return "Starting: Intent { cmp=" + args[args.index("-n") + 1] + " }\n"
     if args[:2] == ["am", "broadcast"]:
         text = base64.b64decode(args[args.index("msg") + 1]).decode("utf-8")
@@ -188,6 +198,8 @@ def _shell(state, command):
         if code == 224:
             state["asleep"] = False
         elif code == 3:
+            _leave(state)
+            state["task"] = None
             state["stack"], state["screen"], state["focus"] = [], "launcher", None
             state["visited"].append("launcher")
         elif code == 4 and state["stack"]:

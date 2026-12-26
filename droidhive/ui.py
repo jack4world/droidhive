@@ -241,11 +241,30 @@ class Adb:
         b64 = base64.b64encode(text.encode("utf-8")).decode("ascii")
         self._input(f"type {len(text)} chars", f"am broadcast -a ADB_INPUT_B64 --es msg {b64}")
 
-    def open(self, package):
+    def _door(self, package):
+        """The activity the launcher would start for this app, as package/.Activity, or None."""
+        try:
+            found = self.shell("cmd package resolve-activity --brief -a android.intent.action.MAIN "
+                               f"-c android.intent.category.LAUNCHER {package}")
+        except UiError:
+            return None
+        return next((l.strip() for l in reversed(found.splitlines()) if l.strip().startswith(package + "/")), None)
+
+    def open(self, package, fresh=False):
+        """Bring the app to the front, as tapping its icon does: it shows whatever it was showing
+        when it was left. fresh=True starts it from its front page instead."""
         if not _PACKAGE.match(package):
             raise Refused(f"{package!r} 不是一个应用包名")
         self.log.append(f"open {package}")
         missing = Refused(f"这台手机上没有安装 {package}，或者它没有可以打开的界面")
+        start = "am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER"
+        if fresh:
+            door = self._door(package)
+            try:
+                if door and "Error" not in self.shell(f"{start} --activity-clear-task -n {door}"):
+                    return
+            except UiError:
+                pass                                   # an old or unusual phone: open it the ordinary way
         try:
             out = self.shell(f"monkey -p {package} -c android.intent.category.LAUNCHER 1")
         except UiError:
@@ -254,11 +273,8 @@ class Adb:
             raise missing
         if "monkey aborted" in out or "SecurityException" in out:
             # this phone does not let adb use monkey: ask the system for the app's front door instead
-            found = self.shell(f"cmd package resolve-activity --brief -c android.intent.category.LAUNCHER {package}")
-            door = next((l.strip() for l in reversed(found.splitlines()) if l.strip().startswith(package + "/")), None)
-            if door is None:
-                raise missing
-            if "Error" in self.shell(f"am start -n {door}"):
+            door = self._door(package)
+            if door is None or "Error" in self.shell(f"{start} -n {door}"):
                 raise missing
 
 
@@ -354,8 +370,11 @@ def perform(phone, guard, screen, act):
     kind = act.get("action")
     if kind == "open":
         guard.check_open(str(act.get("app", "")))
-        phone.open(str(act["app"]))
-        return f"打开 {act['app']}"
+        # coming back from somewhere it may not act: from the app's front page, because the page
+        # of the other app can sit on top of the app's own pages and would come back with them
+        away = not guard.inside(screen)
+        phone.open(str(act["app"]), fresh=away)
+        return f"打开 {act['app']}" + ("（从它的首页开始）" if away else "")
     if kind == "wait":
         time.sleep(max(0.0, min(float(act.get("seconds", 1)), 10.0)))
         return "等待"
@@ -400,11 +419,13 @@ def perform(phone, guard, screen, act):
 
 
 def operate(phone, decide, goal, apps, max_steps=25, gap=1.0, start=None, on_step=None, should_stop=None,
-            read_only=False):
+            read_only=False, trace=False):
     """Run one goal on one phone.
 
     decide(goal, screen, history) -> action dict (or None when the reply could not be read).
-    -> {status, result, steps: [{n, app, action, note}], inputs}
+    start: an app to open first, from its front page (not wherever it was left last time).
+    trace: also keep, with every step, the screen as the model was shown it.
+    -> {status, result, steps: [{n, app, action, note, seen?, reply?}], inputs}
        status: done | gave_up | needs_person | out_of_steps | cancelled
     """
     guard = Guard(apps, read_only)
@@ -412,47 +433,58 @@ def operate(phone, decide, goal, apps, max_steps=25, gap=1.0, start=None, on_ste
     gap = max(MIN_GAP, float(gap))
     steps, status, result = [], "out_of_steps", None
 
-    def note(app, action, text):
-        steps.append({"n": len(steps) + 1, "app": app, "action": action, "note": text})
+    def note(screen, action, text, **more):
+        step = {"n": len(steps) + 1, "app": screen.package if screen else "", "action": action, "note": text}
+        if trace and screen:
+            step["seen"] = screen.describe()[:4000]
+        steps.append(dict(step, **more))
         if on_step:
             on_step(steps)
 
     phone.wake()
     if start:
         guard.check_open(start)
-        phone.open(start)
-        note("", {"action": "open", "app": start}, f"打开 {start}")
+        phone.open(start, fresh=True)
+        note(None, {"action": "open", "app": start}, f"打开 {start}")
         time.sleep(gap)
+    acted = None                                      # (what the screen was, the action taken on it)
     while len(steps) < max_steps:
         if should_stop and should_stop():
             status = "cancelled"
             break
         screen = phone.screen()
+        if acted and acted[0] == (screen.package, screen.text()):
+            # said in the record, where the model reads it: otherwise it repeats the same move
+            steps[-1]["note"] += "（界面没有变化" + ("，这个方向可能已经到头了" if acted[1] == "swipe" else "") + "）"
+        acted = None
         why = guard.stop_reason(screen)
         if why:
             status, result = "needs_person", why
-            note(screen.package, None, "停下：" + why)
+            note(screen, None, "停下：" + why)
             break
         act = decide(goal, screen, steps)
         if not act:
-            note(screen.package, None, "模型的回复不是一个动作")
+            reply = str(getattr(decide, "last_reply", "") or "")[:300]
+            note(screen, None, "模型的回复不是一个动作", **({"reply": reply} if reply else {}))
             continue
         kind = act.get("action")
         if kind == "done":
             status, result = "done", act.get("result")
-            note(screen.package, act, "完成")
+            note(screen, act, "完成")
             break
         if kind == "give_up":
             status, result = "gave_up", str(act.get("reason", ""))[:500]
-            note(screen.package, act, "放弃")
+            note(screen, act, "放弃")
             break
         try:
             text = perform(phone, guard, screen, act)
+            if kind in ("tap", "swipe", "back", "type"):
+                acted = ((screen.package, screen.text()), kind)
         except Refused as e:
             text = "没有执行：" + str(e)
             if kind == "type":                   # what was not typed (a password, say) is not kept either
                 act = dict(act, text="（没有输入，内容不记录）")
-        note(screen.package, act, text)
+        note(screen, act, text)
         time.sleep(gap)
     return {"status": status, "result": result, "steps": steps, "inputs": len(phone.log)}
 
@@ -464,7 +496,8 @@ def llm_decider(llm, meta=None):
         user = (f"目标：{goal}\n\n已经做过的步骤：\n{done}\n\n当前界面：\n<screen>\n"
                 + screen.describe().replace("</screen", "<\\/screen") + "\n</screen>")
         r = llm.complete(SYSTEM, [{"role": "user", "content": user}], max_tokens=300, temperature=0.0, meta=meta)
-        return parse_step(r.get("text", ""))
+        decide.last_reply = r.get("text", "")        # kept for the record when it cannot be read as an action
+        return parse_step(decide.last_reply)
     return decide
 
 
@@ -520,7 +553,7 @@ def self_check(phone, app="com.android.settings", tap="auto", log=print, found=N
         touch = False
         check("允许 adb 模拟点击和按键", False, str(e))
     guard = Guard([app])
-    phone.open(app)
+    phone.open(app, fresh=True)                       # from its front page, not wherever it was left
     time.sleep(2.5)
     first = phone.screen()
     check("读到了界面", first.package == app and len(first.elements) >= 3,
@@ -558,7 +591,7 @@ def self_check(phone, app="com.android.settings", tap="auto", log=print, found=N
             break
         log(f"  “{tap}”在这台手机上会跳到另一个应用（{page.package}），那里不操作；回到 {app} 换一项再试")
         wanted = [w for w in wanted if w != tap and w.casefold() not in (target.text + " " + target.desc).casefold()]
-        phone.open(app)
+        phone.open(app, fresh=True)
         time.sleep(2.5)
         first, target, page = phone.screen(), None, None
         if first.package != app:
