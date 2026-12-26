@@ -85,7 +85,8 @@ class TestPhoneWorkers(unittest.TestCase):
                  "ro.product.cpu.abi": "arm64-v8a"}
         rc, out = self.run_script({"aaa": {"props": props}, "bbb": {"props": dict(props, **{"ro.product.model": "BRC-AN00"})}},
                                   "--size", "400000", "--chunks", "16", "--subtasks", "4", "--items", "600",
-                                  "--sim-latency", "0.02", "--kill-after", "1.5", "--lease-seconds", "4")
+                                  "--sim-latency", "0.02", "--kill-after", "1.5", "--lease-seconds", "4",
+                                  "--probe", "--sweep", "1,2", "--soak", "0.05")
         self.assertEqual(rc, 0, out)
         self.assertIn("RESULT: the phones did the work, and every result checks out", out)
         self.assertIn("杀掉了 phone00 上的工人", out)
@@ -93,6 +94,22 @@ class TestPhoneWorkers(unittest.TestCase):
         self.assertNotIn("[失败]", out)
         self.assertIn("phone01 Redmi BRC-AN00：完成任务", out)
         self.assertIn("电池温度 31.2°C", out)
+        self.assertIn("每台 2 个槽位", out)                                         # the same job at each setting
+        self.assertIn("最快的是每台", out)
+        self.assertIn("第 1 轮", out)                                               # and kept busy for a while
+        self.assertIn("power_supply:", out)
+
+    def test_a_hot_phone_stops_the_long_runs(self):
+        props = {"ro.product.brand": "Redmi", "ro.product.model": "K30", "ro.build.version.release": "10"}
+        rc, out = self.run_script({"aaa": {"props": props}}, "--size", "200000", "--chunks", "8", "--subtasks", "2",
+                                  "--items", "100", "--sim-latency", "0", "--kill-after", "0", "--sweep", "1,2",
+                                  "--soak", "5", "--max-temp", "31")                # the pretend battery is at 31.2
+        self.assertEqual(rc, 0, out)
+        self.assertIn("后面的档位不再试", out)
+        self.assertNotIn("每台 1 个槽位：", out)
+        self.assertIn("第 1 轮", out)
+        self.assertNotIn("第 2 轮", out)
+        self.assertIn("停下：电池温度到了上限 31.0°C", out)
 
     def test_a_phone_that_cannot_be_entered_is_named_and_the_run_fails(self):
         props = {"ro.product.brand": "HONOR", "ro.product.model": "X", "ro.build.version.release": "14"}

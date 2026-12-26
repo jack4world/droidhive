@@ -38,7 +38,7 @@ from droidhive import ui
 from droidhive.client import Client
 from droidhive.coordinator import serve
 from droidhive.hive import Hive
-from droidhive.simcluster import MAP_CODE, run_jobs
+from droidhive.simcluster import MAP_CODE, REDUCE_CODE, count_primes, run_jobs
 
 T_HOME = "/data/data/com.termux/files/home"
 T_PREFIX = "/data/data/com.termux/files/usr"
@@ -366,6 +366,81 @@ class Thermometer(threading.Thread):
                 self.hottest[ph.name] = max(self.hottest[ph.name] or b["temp"], b["temp"])
 
 
+PROBE = ('echo power_supply: $(ls /sys/class/power_supply/ 2>&1); '
+         'for f in /sys/class/power_supply/*/capacity /sys/class/power_supply/*/temp /sys/class/power_supply/*/status; '
+         'do echo "$f = $(cat $f 2>&1 | head -c 60)"; done; '
+         'for z in /sys/class/thermal/thermal_zone*; do echo "$z $(cat $z/type 2>&1 | head -c 40) = $(cat $z/temp 2>&1 | head -c 40)"; done '
+         '| sort -t= -k2 -n -r | head -n 12')
+
+
+def probe(ph, say):
+    """What a process inside Termux can read about this phone's battery and heat, without Termux:API."""
+    say("Termux 里读得到的电池和温度信息（没有装 Termux:API）：\n" + ph.termux(PROBE, timeout=60)[1].strip())
+
+
+def primes_round(c, size, chunks):
+    """One CPU map-reduce over the whole cluster. -> (seconds, the count it came back with)"""
+    step = size // chunks
+    ranges = [{"lo": i * step, "hi": size if i == chunks - 1 else (i + 1) * step} for i in range(chunks)]
+    t0 = time.time()
+    job = c.client.wait(c.client.map_reduce("primes", ranges, MAP_CODE, REDUCE_CODE), timeout=1800)
+    return time.time() - t0, (job["outputs"].get("reduce") or {}).get("primes")
+
+
+def too_hot(meter, limit):
+    meter.read()
+    return [f"{name} {b['temp']}°C" for name, b in meter.last.items() if b["temp"] is not None and b["temp"] >= limit]
+
+
+def sweep(phones, a, meter, log=print):
+    """The same job with different numbers of tasks at once per phone: which is fastest here?
+    -> (ok, the fastest setting)"""
+    log(f"\n== 每台手机同时跑几个任务最快：同一个质数任务（{a.size} 以内，{a.chunks} 块），槽位数依次取 {a.sweep}")
+    want, ok, times = count_primes(a.size), True, {}
+    for slots in a.sweep:
+        hot = too_hot(meter, a.max_temp)
+        if hot:
+            log(f"  停下：电池温度到了上限 {a.max_temp}°C（{hot}），后面的档位不再试")
+            break
+        with PhoneCluster(phones, slots=slots, lease=a.lease_seconds) as c:
+            dt, got = primes_round(c, a.size, a.chunks)
+            share = {name: kinds.get("python", (0, 0.0)) for name, kinds in c.tally().items()}
+        ok &= got == want
+        times[slots] = dt
+        meter.read()
+        log(f"  每台 {slots} 个槽位：{dt:.1f} 秒，结果{'正确' if got == want else '错误'}；"
+            + "；".join(f"{name} 做了 {n} 块、平均每块 {t / n:.2f} 秒、电池 {meter.last[name]['temp']}°C"
+                        for name, (n, t) in sorted(share.items()) if n))
+    best = min(times, key=times.get) if times else None
+    if best is not None:
+        log(f"  最快的是每台 {best} 个槽位（{times[best]:.1f} 秒）；工人自己选的默认值是 4")
+    return ok, best
+
+
+def soak(phones, a, slots, meter, log=print):
+    """Keep the phones busy for a while: does the work slow down as they warm up?"""
+    log(f"\n== 连续干 {a.soak:g} 分钟：一轮接一轮地跑同一个质数任务（每台 {slots or '默认'} 个槽位），看速度和温度怎么变")
+    want, ok, rounds = count_primes(a.size), True, []
+    with PhoneCluster(phones, slots=slots, lease=a.lease_seconds) as c:
+        t0 = time.time()
+        while time.time() - t0 < a.soak * 60:
+            dt, got = primes_round(c, a.size, a.chunks)
+            ok &= got == want
+            rounds.append(dt)
+            meter.read()
+            log(f"  第 {len(rounds)} 轮：{dt:.1f} 秒，结果{'正确' if got == want else '错误'}；"
+                + "，".join(f"{ph.name} 电池 {meter.last[ph.name]['temp']}°C" for ph in phones)
+                + f"（已经 {(time.time() - t0) / 60:.1f} 分钟）")
+            hot = too_hot(meter, a.max_temp)
+            if hot:
+                log(f"  停下：电池温度到了上限 {a.max_temp}°C（{hot}）")
+                break
+    if len(rounds) >= 2:
+        log(f"  共 {len(rounds)} 轮：第一轮 {rounds[0]:.1f} 秒，最后一轮 {rounds[-1]:.1f} 秒，"
+            f"最慢的一轮 {max(rounds):.1f} 秒（比第一轮慢 {(max(rounds) / rounds[0] - 1) * 100:.0f}%）")
+    return ok
+
+
 def here_seconds(size, chunks):
     """How long one middle chunk of the map-reduce takes on this computer, alone."""
     scope = {}
@@ -452,6 +527,12 @@ def main():
     p.add_argument("--sim-latency", type=float, default=0.2,
                    help="seconds the stand-in model takes per answer, in place of a real model's thinking time")
     p.add_argument("--lease-seconds", type=float, default=15, help="a silent worker loses its task after this long")
+    p.add_argument("--probe", action="store_true", help="show what Termux can read about battery and heat on each phone")
+    p.add_argument("--sweep", type=lambda v: [int(x) for x in v.split(",") if x], default=[],
+                   help="also time the CPU job with these numbers of tasks at once per phone, e.g. 4,6,8")
+    p.add_argument("--soak", type=float, default=0, help="also keep the phones busy for this many minutes")
+    p.add_argument("--max-temp", type=float, default=43.0,
+                   help="battery deg C (as Android reports it) at which --sweep and --soak stop")
     p.add_argument("--out", default="phone_workers_out")
     a = p.parse_args()
 
@@ -493,6 +574,10 @@ def main():
         sys.exit(0 if not failed else 1)
 
     ok = not failed
+    if a.probe:
+        print("\n== 不装 Termux:API 时，手机自己能读到什么")
+        for ph in ready:
+            probe(ph, say_for(ph))
     if a.tests:
         print("\n== 在每台手机的 Termux 里跑测试（同时进行，要几分钟到十几分钟）")
         passed = {}
@@ -518,7 +603,6 @@ def main():
         print("RESULT: FAILED")
         sys.exit(1)
     finally:
-        meter.done.set()
         meter.read()
 
     here = here_seconds(a.size, a.chunks)
@@ -533,6 +617,22 @@ def main():
         if per:
             print(f"    质数的一块计算：这台手机平均 {per:.2f} 秒（几个槽位同时在算），这台电脑单独算 {here:.2f} 秒，手机慢 {per / here:.1f} 倍")
         print(f"    电池温度 {first['temp']}°C → {last['temp']}°C，最高 {meter.hottest[ph.name]}°C；电量 {first['level']}% → {last['level']}%")
+    best = a.slots
+    try:
+        if a.sweep:
+            fine, best = sweep(ready, a, meter)
+            ok &= fine
+        if a.soak:
+            ok &= soak(ready, a, best, meter)
+    except SetupError as e:
+        print(f"集群没有跑起来：{e}")
+        ok = False
+    meter.done.set()
+    if a.sweep or a.soak:
+        print("\n== 全程的电池温度和电量（安卓自己报的）")
+        for ph in ready:
+            first, last = meter.first[ph.name], meter.last[ph.name]
+            print(f"  {ph.name} {ph.who}：{first['temp']}°C → {last['temp']}°C，最高 {meter.hottest[ph.name]}°C；电量 {first['level']}% → {last['level']}%")
     print("\nRESULT:", "the phones did the work, and every result checks out" if ok else "FAILED")
     sys.exit(0 if ok else 1)
 
