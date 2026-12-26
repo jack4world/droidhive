@@ -199,13 +199,22 @@ def setup(ph, code, cache, want_ffmpeg=False, say=print):
     if rc:
         raise SetupError(f"电脑进不了这台手机上的 Termux（{brief(out)}）。只有 GitHub 发布的调试版允许这样做；"
                          "如果手机上装的是 F-Droid 版，要么卸掉它重跑这个脚本，要么按 README“上真机”一节在手机上手动启动工人。")
-    if ph.sh("run-as com.termux test -x files/usr/bin/bash")[0]:
+    # `ls`, not `test -x`: Android 10 has no `test` program for run-as to start
+    unpacked = lambda: "No such file" not in ph.sh("run-as com.termux ls files/usr/bin/bash")[1] and \
+        not ph.sh("run-as com.termux ls files/usr/bin/bash")[0]
+    if not unpacked():
         say("第一次打开 Termux，等它解开自带的基础环境（请保持手机亮屏）")
         ph.sh("am start -n com.termux/.app.TermuxActivity")
         deadline = time.time() + 300
-        while ph.sh("run-as com.termux test -x files/usr/bin/bash")[0]:
+        while not unpacked():
             if time.time() > deadline:
-                raise SetupError("Termux 的基础环境一直没有出现。请在手机上手动打开一次 Termux，等它显示出命令行，再重跑。")
+                rc, out = ph.sh("run-as com.termux ls files/usr/bin/bash")
+                try:
+                    seen = ui.Adb(ph.serial, adb=ph.adb_path).screen().describe(limit=12)
+                except (ui.UiError, ui.Refused) as e:
+                    seen = f"（读不到屏幕：{e}）"
+                raise SetupError("Termux 的基础环境一直没有出现。请在手机上手动打开一次 Termux，等它显示出命令行，再重跑。"
+                                 f"\n检查命令的回答：{brief(out) or rc}\n手机屏幕上现在是：\n{seen}")
             time.sleep(5)
         time.sleep(5)
     missing = [p for p, wanted in (("python", True), ("ffmpeg", want_ffmpeg)) if wanted and ph.termux(f"command -v {p}")[0]]

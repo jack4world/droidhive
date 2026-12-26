@@ -52,7 +52,10 @@ elif command.startswith("run-as com.termux "):
         print("run-as: package not debuggable: com.termux")
         sys.exit(1)
     rest = command[len("run-as com.termux "):]
-    if rest == "id" or rest.startswith("test -x "):
+    if rest.startswith("test "):                       # Android 10 has no such program
+        print("run-as: exec failed for test: No such file or directory")
+        sys.exit(1)
+    if rest == "id" or rest.startswith("ls files/usr/bin/bash"):
         sys.exit(0)
     inner = rest[rest.index("-lc '") + 5:-1].replace("/data/local/tmp", os.path.join(ROOT, serial, "tmp"))
     sys.exit(subprocess.run(["bash", "-c", inner], env=dict(os.environ, HOME=home)).returncode)
