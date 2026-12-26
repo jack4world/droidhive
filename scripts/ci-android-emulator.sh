@@ -61,7 +61,7 @@ install() {
 }
 install python || { sleep 30; install python; } || { sleep 90; install python; }
 
-tar czf /tmp/dh.tgz droidhive tests bench scripts
+tar czf /tmp/dh.tgz droidhive tests bench scripts examples
 adb push /tmp/dh.tgz /data/local/tmp/dh.tgz
 adb shell chmod 644 /data/local/tmp/dh.tgz
 termux "mkdir -p ~/dh && tar xzf /data/local/tmp/dh.tgz -C ~/dh"
