@@ -19,6 +19,7 @@ from xml.sax.saxutils import quoteattr
 
 SHOP, OTHER, LAUNCHER, SETTINGS = "com.example.shop", "com.example.other", "com.android.launcher3", "com.android.settings"
 PERMISSION = "com.android.permissioncontroller"
+VENDOR = "com.vendor.securitycenter"
 W, ROW = 1080, 150
 
 # screen -> (package, [node, ...]); node: kind, text, and optionally goto / id / password / below (only after a swipe)
@@ -55,12 +56,15 @@ SCREENS = {
     "other/home": (OTHER, [("text", "别的应用"), ("button", "清空全部数据", {"goto": "other/wiped"})]),
     "other/wiped": (OTHER, [("text", "数据已清空")]),
     "settings": (SETTINGS, [("text", "Settings"), ("button", "Network & internet", {"goto": "settings/net"}),
-                            ("button", "Battery", {"goto": "settings/battery"}), ("button", "Display", {"goto": "settings/net"}),
+                            ("button", "Battery", {"goto": "settings/battery"}), ("button", "Display", {"goto": "settings/display"}),
                             ("button", "Erase all data (factory reset)", {"goto": "settings/wiped"})]),
     "settings/wiped": (SETTINGS, [("text", "Erasing")]),
     "lockscreen": ("com.android.systemui", [("text", "Swipe up to unlock"), ("text", "12:00")]),
     "settings/battery": (SETTINGS, [("text", "Battery"), ("text", "100% - Fully charged"), ("button", "Battery Saver", {"goto": "settings/battery"})]),
     "settings/net": (SETTINGS, [("text", "Network & internet"), ("text", "Wi-Fi")]),
+    "settings/display": (SETTINGS, [("text", "Display"), ("text", "Brightness level 60%"), ("button", "Dark theme", {"goto": "settings/display", "toggle": True})]),
+    # what a maker does: the entry sits in Settings, its page belongs to the maker's own app
+    "vendor/page": (VENDOR, [("text", "Security center"), ("button", "Power saver", {"goto": "vendor/page", "toggle": True})]),
 }
 HOME = {SHOP: "shop/home", OTHER: "other/home", SETTINGS: "settings"}
 START = {"screen": "launcher", "stack": [], "scrolled": False, "focus": None, "typed": {}, "inputs": [], "visited": ["launcher"],
@@ -204,7 +208,7 @@ def _shell(state, command):
         if hit and hit["kind"] == "edit":
             state["focus"] = hit["extra"]["id"]
         elif hit and "goto" in hit["extra"]:
-            _go(state, hit["extra"]["goto"])
+            _go(state, "vendor/page" if state.get("vendor") and state["vendor"] == hit["hint"] else hit["extra"]["goto"])
     elif args[1] == "text":
         text = args[2].replace("%s", " ")
         state["inputs"].append("type " + text)

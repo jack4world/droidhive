@@ -31,23 +31,14 @@ def describe(phone):
 
 
 def pick_entry(phone):
-    """A harmless Settings entry that is on this phone's screen, whatever its language or maker."""
-    guard = ui.Guard([SETTINGS], read_only=True)
-    phone.wake()
-    phone.open(SETTINGS)
-    time.sleep(2.5)
-    screen = phone.screen()
-    if screen.package != SETTINGS:
-        return None, f"打开设置后停在了 {screen.package or '未知界面'}（手机可能还锁着屏）"
-    for _ in range(4):
-        for word in ui.SAFE_SETTINGS:
-            e = screen.find(word)
-            if e is not None and not e.toggle:
-                return word, None
-        ui.perform(phone, guard, screen, {"action": "swipe", "direction": "up"})
-        time.sleep(1.2)
-        screen = phone.screen()
-    return None, "设置里没有找到可以拿来试的条目：" + screen.text()[:120].replace("\n", " / ")
+    """Check this phone by hand first (no cluster, no model) and return a harmless Settings
+    entry that works on it: one whose page belongs to Settings itself, whatever the phone's
+    language or maker. -> (entry or None, why not)"""
+    said, found = [], {}
+    ok = ui.self_check(phone, SETTINGS, log=said.append, found=found)
+    if ok:
+        return found["entry"], None
+    return None, "体检没有通过：\n" + "\n".join(said)
 
 
 def show(name, out):
@@ -104,7 +95,10 @@ def main():
         for name, jid in jobs.items():
             job = c.client.wait(jid, timeout=300)
             out = (job.get("outputs") or {}).get("ui") or {"status": job["state"], "steps": [], "result": job.get("errors")}
-            good = out["status"] == "done" and entries[name].casefold() in str(out["result"]).casefold()
+            steps = out.get("steps") or [{}]
+            good = (out["status"] == "done" and entries[name].casefold() in str(out["result"]).casefold()
+                    and steps[-1].get("app") == SETTINGS                       # it ended inside Settings
+                    and not any(str(s.get("note", "")).startswith("没有执行") for s in steps))
             ok &= good
             print(f"  {name}（{phones[name][1].get('model', phones[name][0])}）：{'通过' if good else '失败'}")
             show(name, out)

@@ -247,13 +247,31 @@ class TestOnThePretendPhone(unittest.TestCase):
         said.clear()
         with FakePhone() as phone:                                                  # left to choose, it picks a harmless entry
             self.assertTrue(ui.self_check(ui.Adb("fake-phone", adb=phone.adb), SETTINGS, log=said.append))
-            self.assertEqual(phone.state()["visited"][2], "settings/battery")
-        self.assertTrue(any("找到了“Battery”" in line for line in said))
+            self.assertEqual(phone.state()["visited"][2], "settings/display")
+        self.assertTrue(any("找到了“Display”" in line for line in said))
         said.clear()
         with FakePhone(screen="lockscreen", locked=True) as phone:                  # a phone that is still locked
             self.assertFalse(ui.self_check(ui.Adb("fake-phone", adb=phone.adb), SETTINGS, log=said.append))
             self.assertEqual([i for i in phone.state()["inputs"] if i.startswith(("tap", "swipe"))], [])
         self.assertTrue(any("锁屏" in line for line in said))
+
+    def test_an_entry_whose_page_belongs_to_another_app_is_left_alone(self):
+        """On a real Redmi the battery entry of Settings opens the maker's security app."""
+        said, found = [], {}
+        with FakePhone(vendor="Display") as phone:
+            ok = ui.self_check(ui.Adb("fake-phone", adb=phone.adb), SETTINGS, log=said.append, found=found)
+            state = phone.state()
+        self.assertTrue(ok, "\n".join(said))
+        self.assertEqual(found, {"entry": "Battery"})                               # the next entry, which stays in Settings
+        self.assertEqual(state["visited"], ["launcher", "settings", "vendor/page", "settings", "settings/battery", "settings", "launcher"])
+        self.assertEqual(state["inputs"], ["key 224", "open com.android.settings", "tap Display", "open com.android.settings",
+                                           "tap Battery", "key 4", "key 3"])        # nothing was sent while in the other app
+        self.assertTrue(any("跳到另一个应用（com.vendor.securitycenter）" in line for line in said))
+        said.clear()
+        with FakePhone(vendor="Display") as phone:                                  # told to use that entry: it says why not
+            self.assertFalse(ui.self_check(ui.Adb("fake-phone", adb=phone.adb), SETTINGS, "Display", log=said.append))
+            self.assertNotIn("key 4", phone.state()["inputs"])
+        self.assertTrue(any("跳到另一个应用" in line for line in said))
 
     def test_a_phone_that_lets_adb_look_but_not_touch(self):
         """Redmi, OPPO and others refuse simulated input until one more developer switch is on."""

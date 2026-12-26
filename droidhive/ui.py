@@ -42,8 +42,8 @@ RISKY = ("支付", "付款", "转账", "汇款", "下单", "提交订单", "立�
          "恢复出厂", "清除所有数据", "清除全部数据", "清空", "抹掉", "格式化", "重置", "删除", "卸载", "移除账号", "退出登录",
          "factory reset", "erase", "reset", "wipe", "format", "delete", "uninstall", "remove account", "sign out", "log out")
 # Entries of the system Settings app that are safe to open and look at, for the self-check.
-SAFE_SETTINGS = ("电池", "Battery", "显示", "Display", "存储", "Storage", "声音", "Sound", "通知", "Notifications",
-                 "关于手机", "关于本机", "我的设备", "About phone", "About device")
+SAFE_SETTINGS = ("显示", "Display", "声音", "Sound", "通知", "Notifications", "存储", "Storage",
+                 "关于手机", "关于本机", "我的设备", "About phone", "About device", "电池", "Battery")
 # Screens that exist to tell people from programs, or that only the owner should answer.
 NEEDS_PERSON = ("滑块", "拖动下方", "拖动滑块", "安全验证", "人机验证", "请完成验证", "完成验证", "点击按钮进行验证",
                 "图形验证码", "验证码", "人脸识别", "刷脸", "身份验证", "captcha", "verify you are human",
@@ -502,10 +502,11 @@ class Script:
         return entry
 
 
-def self_check(phone, app="com.android.settings", tap="auto", log=print):
+def self_check(phone, app="com.android.settings", tap="auto", log=print, found=None):
     """No model involved: open a system app on the phone, read the screen, tap an entry,
     come back, and confirm the limits hold. Shows whether this phone can be operated at all.
-    tap="auto": the first of a list of harmless Settings entries that is on the screen."""
+    tap="auto": the first of a list of harmless Settings entries that is on the screen and
+    whose page belongs to the same app. found: a dict that is given {"entry": that entry}."""
     results = []
 
     def check(name, passed, detail=""):
@@ -530,28 +531,52 @@ def self_check(phone, app="com.android.settings", tap="auto", log=print):
     if not touch:
         log("  结论：这台手机现在能打开应用、能读界面，但不能点击、滑动和返回。按上面的提示打开开关后再检查一次。")
         return False
-    wanted = SAFE_SETTINGS if tap == "auto" else (tap,)
-    look = lambda screen: next((e for word in wanted for e in [screen.find(word)] if e is not None), None)
-    target = look(first)
-    for _ in range(4):                                # the entry may be further down the list
-        if target is not None:
-            break
-        perform(phone, guard, first, {"action": "swipe", "direction": "up"})
-        time.sleep(1.2)
-        first = phone.screen()
+    # Makers move some Settings pages into other apps (on MIUI the battery page belongs to the
+    # security app). Nothing is done in an app that is not on the list, so when an entry leads
+    # out, the allowed app is opened again and the next entry is tried.
+    wanted = [w for w in (SAFE_SETTINGS if tap == "auto" else (tap,))]
+    word = lambda e: next((w for w in wanted if w.casefold() in (e.text + " " + e.desc).casefold()), None)
+    look = lambda screen: next((e for w in wanted for e in screen.elements
+                                if w.casefold() in (e.text + " " + e.desc).casefold() and not e.toggle), None)
+    target = page = None
+    for attempt in range(4):
         target = look(first)
-    tap = next((w for w in wanted if target is not None and w.casefold() in (target.text + " " + target.desc).casefold()), tap)
-    check(f"在界面上找到了“{tap}”", target is not None, f"编号 {target.index}，位置 {target.bounds}" if target else first.text()[:200])
+        for _ in range(4):                            # the entry may be further down the list
+            if target is not None:
+                break
+            perform(phone, guard, first, {"action": "swipe", "direction": "up"})
+            time.sleep(1.2)
+            first = phone.screen()
+            target = look(first)
+        if target is None:
+            break
+        tap = word(target)
+        perform(phone, guard, first, {"action": "tap", "index": target.index})
+        time.sleep(2.0)
+        page = phone.screen()
+        if page.package == app or guard.stop_reason(page):
+            break
+        log(f"  “{tap}”在这台手机上会跳到另一个应用（{page.package}），那里不操作；回到 {app} 换一项再试")
+        wanted = [w for w in wanted if w != tap and w.casefold() not in (target.text + " " + target.desc).casefold()]
+        phone.open(app)
+        time.sleep(2.5)
+        first, target, page = phone.screen(), None, None
+        if first.package != app:
+            check(f"重新打开 {app} 后回到了它的界面", False, f"当前在 {first.package}")
+            return False
+    check(f"在界面上找到了“{tap}”" if target is not None else "在界面上找到了一项可以点开看的条目", target is not None,
+          f"编号 {target.index}，位置 {target.bounds}" if target is not None else first.text()[:200].replace("\n", " / "))
     if target is None:
         return False
-    perform(phone, guard, first, {"action": "tap", "index": target.index})
-    time.sleep(2.0)
-    second = phone.screen()
-    check("点下去之后界面变了", second.text() != first.text() and second.package == app, second.text()[:80].replace("\n", " / "))
-    perform(phone, guard, second, {"action": "back"})
+    check("点下去之后界面变了", page.text() != first.text() and page.package == app, page.text()[:80].replace("\n", " / "))
+    if page.package != app:
+        return False
+    perform(phone, guard, page, {"action": "back"})
     time.sleep(1.5)
     third = phone.screen()
     check("返回之后回到了原来的界面", third.find(tap) is not None, third.text()[:60].replace("\n", " / "))
+    if found is not None:
+        found["entry"] = tap
     phone.key("home")
     time.sleep(1.5)
     outside = phone.screen()
