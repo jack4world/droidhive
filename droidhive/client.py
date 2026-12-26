@@ -92,11 +92,12 @@ class Client:
                                    "output": True, "requires": {"no_spec": True}}], meta)
 
     def ui(self, goal, apps, start=None, llm="proxy", max_steps=25, script=None, phone=None, gap=1.0,
-           budget_tokens=None, name="ui"):
+           budget_tokens=None, name="ui", read_only=False):
         """Have one phone operate its own screen towards `goal`, inside `apps` only (see ui.py).
         phone: run on the worker with this name. It is never run twice: if the phone goes away
         part-way, the task fails instead of starting again somewhere else."""
-        payload = {"goal": goal, "apps": list(apps), "start": start, "llm": llm, "max_steps": max_steps, "gap": gap}
+        payload = {"goal": goal, "apps": list(apps), "start": start, "llm": llm, "max_steps": max_steps, "gap": gap,
+                   "read_only": bool(read_only)}
         if script:
             payload["script"] = script
         requires = {"caps": ["ui"], "no_spec": True, "once": True}

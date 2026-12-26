@@ -225,17 +225,22 @@ def cmd_ui(a):
             if a.action == "screen":
                 print(phone.screen().describe())
                 return
-            print(f"检查能否操作这台手机（打开 {a.app}，点“{a.tap}”，再返回；不涉及模型）")
+            print(f"检查能否操作这台手机（打开 {a.app}，点开一项，再返回；不涉及模型）")
             ok = ui.self_check(phone, a.app, a.tap)
         except (ui.UiError, ui.Refused) as e:
-            sys.exit(f"操作失败：{e}")
+            hint = ""
+            if "INJECT_EVENTS" in str(e) or "SecurityException" in str(e):
+                hint = "\n这台手机不允许通过 USB 模拟点击。小米、红米：在开发者选项里打开“USB 调试（安全设置）”后重试。"
+            elif "unauthorized" in str(e):
+                hint = "\n手机上会弹出“允许 USB 调试吗”，点允许后重试。"
+            sys.exit(f"操作失败：{e}{hint}")
         print("RESULT:", "this phone can be operated, and the limits hold" if ok else "CHECK FAILED")
         sys.exit(0 if ok else 1)
     if not a.goal or not a.apps:
         sys.exit('ui run needs a goal and --apps, e.g.: ui run --apps com.example.shop "打开订单页，读出最近一单的状态"')
     c = _client(a)
     jid = c.ui(" ".join(a.goal), [x for x in a.apps.split(",") if x], start=a.start, llm=a.llm,
-               max_steps=a.max_steps, phone=a.phone, budget_tokens=a.budget)
+               max_steps=a.max_steps, phone=a.phone, budget_tokens=a.budget, read_only=a.read_only)
     print(jid)
     if a.wait:
         job = c.wait(jid)
@@ -469,7 +474,8 @@ def main(argv=None):
     s.add_argument("--wait", action="store_true")
     s.add_argument("--serial", help="screen/check: which adb device")
     s.add_argument("--app", default="com.android.settings", help="check: the app to open")
-    s.add_argument("--tap", default="Battery", help="check: text of the entry to tap")
+    s.add_argument("--tap", default="auto", help="check: text of the entry to tap (default: a harmless Settings entry it finds)")
+    s.add_argument("--read-only", action="store_true", help="run: look only; no typing, no switches")
     s.set_defaults(fn=cmd_ui)
 
     s = sub.add_parser("extract", help="pull structured fields out of many texts, then report on them")

@@ -29,3 +29,5 @@ mac-*.log
 mac-test-hive.db*
 .mac-test-worker/
 /mac-test.command
+/phone-test.command
+phone-test.log

@@ -419,7 +419,7 @@ python -m droidhive extract run --input real_sample/reviews.jsonl --gold real_sa
 
 - 任务必须列出允许操作的应用（包名）；离开这个范围，agent 只能回到允许的应用，别的什么都做不了。
 - 不往密码框里输入；登录由人完成。
-- 不点付款、下单、转账、充值、注销、授权这类按钮。
+- 不点付款、下单、转账、充值、注销、授权这类按钮，也不点删除、清空、卸载、重置、恢复出厂这类不可撤销的按钮。
 - 遇到验证码、滑块、人脸、“验证身份”的界面，或系统的权限、安装弹窗，立刻停下，结果里写明需要人处理。
 - 两次操作之间有固定间隔（默认 1 秒，最短 0.3 秒），最多 60 步。
 - 同一台手机一次只做一个目标。手机中途掉线，任务直接失败，不会自动重做，因为前面的操作可能已经生效。
@@ -449,6 +449,10 @@ python -m droidhive ui check
 python -m droidhive ui screen
 python -m droidhive ui run --apps com.example.shop --start com.example.shop --wait "打开我的订单，读出最近一单的状态"
 ```
+
+只想让它看、不想让它动任何东西时，加 `--read-only`：除了上面的限制，还不输入任何内容、不碰任何开关。任务可以这样把限制收得更紧，但不能放松。
+
+手机插在 Mac 上时，双击 `scripts/phone-test.command` 可以一次做完体检：列出 adb 看到的手机，对每台打开设置、点开一项、返回，再让所有手机同时作为集群里的工人执行同样的步骤；最后可选一步真实模型的只读任务（在设置里找出 Android 版本，并与手机自己的系统属性核对）。
 
 任务的结果里有 `status`（`done` 完成、`gave_up` 模型放弃、`needs_person` 需要人处理、`out_of_steps` 步数用完）、`result`（读到的数据写在这里）和每一步的记录。想指定某一台手机，加 `--phone <工人名字>`。
 

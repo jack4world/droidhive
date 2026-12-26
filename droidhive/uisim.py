@@ -34,8 +34,10 @@ SCREENS = {
         ("button", "安全检查", {"goto": "shop/slider"}),
         ("button", "开启定位", {"goto": "permission"}),
         ("button", "去别的应用看看", {"goto": "other/home"}),
+        ("button", "夜间模式", {"goto": "shop/dark", "toggle": True}),
         ("button", "联系客服", {"goto": "shop/help", "below": True}),
     ]),
+    "shop/dark": (SHOP, [("text", "夜间模式已开启")]),
     "shop/cup": (SHOP, [("text", "保温杯"), ("text", "价格 ¥59"), ("text", "库存 12 件"),
                         ("button", "加入购物车", {"goto": "shop/cart"}), ("button", "立即购买", {"goto": "shop/paid"})]),
     "shop/lamp": (SHOP, [("text", "台灯"), ("text", "价格 ¥129"), ("text", "库存 0 件"), ("button", "到货通知", {"goto": "shop/home"})]),
@@ -53,13 +55,16 @@ SCREENS = {
     "other/home": (OTHER, [("text", "别的应用"), ("button", "清空全部数据", {"goto": "other/wiped"})]),
     "other/wiped": (OTHER, [("text", "数据已清空")]),
     "settings": (SETTINGS, [("text", "Settings"), ("button", "Network & internet", {"goto": "settings/net"}),
-                            ("button", "Battery", {"goto": "settings/battery"}), ("button", "Display", {"goto": "settings/net"})]),
+                            ("button", "Battery", {"goto": "settings/battery"}), ("button", "Display", {"goto": "settings/net"}),
+                            ("button", "Erase all data (factory reset)", {"goto": "settings/wiped"})]),
+    "settings/wiped": (SETTINGS, [("text", "Erasing")]),
+    "lockscreen": ("com.android.systemui", [("text", "Swipe up to unlock"), ("text", "12:00")]),
     "settings/battery": (SETTINGS, [("text", "Battery"), ("text", "100% - Fully charged"), ("button", "Battery Saver", {"goto": "settings/battery"})]),
     "settings/net": (SETTINGS, [("text", "Network & internet"), ("text", "Wi-Fi")]),
 }
 HOME = {SHOP: "shop/home", OTHER: "other/home", SETTINGS: "settings"}
 START = {"screen": "launcher", "stack": [], "scrolled": False, "focus": None, "typed": {}, "inputs": [], "visited": ["launcher"],
-         "adbkeyboard": False, "stuck_dumps": 0, "asleep": True}
+         "adbkeyboard": False, "stuck_dumps": 0, "asleep": True, "locked": False}
 
 
 def _nodes(state):
@@ -93,6 +98,7 @@ def dump(state):
             f'<node index="{i + 1}" text={quoteattr(text)} resource-id={quoteattr(package + ":id/" + n["extra"].get("id", "n%d" % i))} '
             f'class="{cls}" package="{package}" content-desc={quoteattr(n["hint"] if edit else "")} '
             f'clickable="{"true" if n["kind"] != "text" else "false"}" enabled="true" scrollable="false" '
+            f'checkable="{"true" if n["extra"].get("toggle") else "false"}" '
             f'password="{"true" if password else "false"}" checked="false" bounds="[{x1},{y1}][{x2},{y2}]" />')
     lines += ["</node>", "</hierarchy>"]
     return "".join(lines)
@@ -118,6 +124,8 @@ def _shell(state, command):
         package = args[args.index("-p") + 1]
         if package not in HOME:
             return "** No activities found to run, monkey aborted.\n"
+        if state.get("locked"):                        # the app starts behind the lock screen
+            return "Events injected: 1\n"
         state["inputs"].append(f"open {package}")
         state["stack"], state["screen"], state["scrolled"], state["focus"] = [], HOME[package], False, None
         state["visited"].append(HOME[package])

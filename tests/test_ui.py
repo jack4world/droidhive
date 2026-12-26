@@ -136,6 +136,40 @@ class TestOnThePretendPhone(unittest.TestCase):
                     ui.operate(driver, ui.Script([]), "x", apps)
             self.assertEqual(phone.state()["inputs"], ["key 224"])
 
+    def test_nothing_that_cannot_be_undone(self):
+        with FakePhone() as phone:
+            out, state = run(phone, [{"action": "tap", "find": "Erase all data"}, {"action": "done", "result": "x"}],
+                             apps=[SETTINGS], start=SETTINGS)
+        self.assertNotIn("settings/wiped", state["visited"])
+        self.assertTrue(any("不自动执行" in s["note"] for s in out["steps"]))
+        guard, e = ui.Guard([SHOP]), ui.Element()
+        for label in ("删除订单", "清空购物车", "恢复出厂设置", "卸载应用", "退出登录", "Delete", "Reset network settings", "Sign out"):
+            e.text, e.desc, e.toggle = label, "", False
+            with self.assertRaises(ui.Refused, msg=label):
+                guard.check_tap(e)
+        for label in ("查看订单", "下一页", "Battery", "Display", "保温杯 ¥59", "搜索"):
+            e.text = label
+            guard.check_tap(e)                                                      # ordinary navigation is not caught
+
+    def test_a_read_only_task_changes_nothing(self):
+        script = [{"action": "tap", "find": "夜间模式"}, {"action": "type", "find": "搜索商品", "text": "cup"},
+                  {"action": "tap", "find": "保温杯"}, {"expect": "库存"}]
+        with FakePhone() as phone:
+            out, state = run(phone, script, read_only=True)
+            shown = ui.Adb("fake-phone", adb=phone.adb)
+            phone.set(screen="shop/home")
+            listing = shown.screen().describe()
+        self.assertEqual(out["status"], "done")                                     # it can still look around
+        self.assertIn("价格 ¥59", out["result"])
+        self.assertNotIn("shop/dark", state["visited"])
+        self.assertEqual(state["typed"], {})
+        notes = [s["note"] for s in out["steps"]]
+        self.assertTrue(any("不改动开关" in n for n in notes) and any("不输入任何内容" in n for n in notes))
+        self.assertIn('开关 "夜间模式"', listing)                                    # and the model is told what is a switch
+        with FakePhone() as phone:                                                  # without read_only the switch can be used
+            out, state = run(phone, script[:1] + [{"expect": "已开启"}])
+        self.assertIn("shop/dark", state["visited"])
+
     def test_a_task_cannot_loosen_the_limits(self):
         with FakePhone() as phone:
             driver = ui.Adb("fake-phone", adb=phone.adb)
@@ -210,6 +244,16 @@ class TestOnThePretendPhone(unittest.TestCase):
         self.assertEqual(sum("[通过]" in line for line in said), 6)
         with FakePhone() as phone:
             self.assertFalse(ui.self_check(ui.Adb("fake-phone", adb=phone.adb), SETTINGS, "No such entry", log=said.append))
+        said.clear()
+        with FakePhone() as phone:                                                  # left to choose, it picks a harmless entry
+            self.assertTrue(ui.self_check(ui.Adb("fake-phone", adb=phone.adb), SETTINGS, log=said.append))
+            self.assertEqual(phone.state()["visited"][2], "settings/battery")
+        self.assertTrue(any("找到了“Battery”" in line for line in said))
+        said.clear()
+        with FakePhone(screen="lockscreen", locked=True) as phone:                  # a phone that is still locked
+            self.assertFalse(ui.self_check(ui.Adb("fake-phone", adb=phone.adb), SETTINGS, log=said.append))
+            self.assertEqual([i for i in phone.state()["inputs"] if i.startswith(("tap", "swipe"))], [])
+        self.assertTrue(any("锁屏" in line for line in said))
 
 
 class TestOnCluster(unittest.TestCase):
