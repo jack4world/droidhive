@@ -460,8 +460,11 @@ def soak(phones, a, slots, meter, log=print):
                 log(f"  停下：电池温度超过上限 {a.max_temp}°C 四度以上（{hot}）")
                 break
     if len(rounds) >= 2:
+        half = rounds[len(rounds) // 2:]
         log(f"  共 {len(rounds)} 轮：第一轮 {rounds[0]:.1f} 秒，最后一轮 {rounds[-1]:.1f} 秒，"
             f"最慢的一轮 {max(rounds):.1f} 秒（比第一轮慢 {(max(rounds) / rounds[0] - 1) * 100:.0f}%）")
+        log(f"  每台 {slots or '默认'} 个槽位：全程平均每分钟 {a.chunks * len(rounds) / (sum(rounds) / 60):.0f} 块，"
+            f"后半段平均每分钟 {a.chunks * len(half) / (sum(half) / 60):.0f} 块；期间让手机休息了 {meter.rests} 次")
     return ok
 
 
@@ -569,6 +572,8 @@ def main():
     p.add_argument("--sweep", type=lambda v: [int(x) for x in v.split(",") if x], default=[],
                    help="also time the CPU job with these numbers of tasks at once per phone, e.g. 4,6,8")
     p.add_argument("--soak", type=float, default=0, help="also keep the phones busy for this many minutes")
+    p.add_argument("--soak-slots", type=lambda v: [int(x) for x in v.split(",") if x], default=[],
+                   help="do the long run once for each of these numbers of tasks at once per phone, e.g. 8,4")
     p.add_argument("--max-temp", type=float, default=43.0,
                    help="battery deg C (as Android reports it) at which a phone is rested; 4 above it the long runs stop")
     p.add_argument("--out", default="phone_workers_out")
@@ -660,8 +665,8 @@ def main():
         if a.sweep:
             fine, best = sweep(ready, a, meter)
             ok &= fine
-        if a.soak:
-            ok &= soak(ready, a, best, meter)
+        for slots in (a.soak_slots or [best]) if a.soak else []:
+            ok &= soak(ready, a, slots, meter)
     except SetupError as e:
         print(f"集群没有跑起来：{e}")
         ok = False

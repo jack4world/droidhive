@@ -104,12 +104,15 @@ class TestPhoneWorkers(unittest.TestCase):
         props = {"ro.product.brand": "Redmi", "ro.product.model": "K30", "ro.build.version.release": "10"}
         rc, out = self.run_script({"aaa": {"props": props, "temp": 441}, "bbb": {"props": props, "temp": 300}},
                                   "--size", "200000", "--chunks", "8", "--subtasks", "2", "--items", "600",
-                                  "--sim-latency", "0", "--kill-after", "0", "--soak", "0.08", "--max-temp", "43")
+                                  "--sim-latency", "0", "--kill-after", "0", "--soak", "0.08", "--soak-slots", "2,1",
+                                  "--max-temp", "43")
         self.assertEqual(rc, 0, out)
         self.assertIn("phone00 电池 44.1°C，到了上限 43.0°C：让它休息", out)
         self.assertNotIn("phone01 电池 30.0°C，到了上限", out)
         self.assertNotIn("四度以上", out)                                            # warm, not dangerous: the run goes on
         self.assertIn("第 3 轮", out)
+        self.assertIn("每台 2 个槽位：全程平均每分钟", out)                           # once for each setting asked for
+        self.assertIn("每台 1 个槽位：全程平均每分钟", out)
 
     def test_a_hot_phone_stops_the_long_runs(self):
         props = {"ro.product.brand": "Redmi", "ro.product.model": "K30", "ro.build.version.release": "10"}

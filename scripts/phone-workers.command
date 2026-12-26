@@ -10,8 +10,9 @@
 # 然后协调器跑在这台电脑上（只听 127.0.0.1），每台手机通过 adb reverse 沿着 USB 线连回来，
 # 在手机上跑：质数 map-reduce、会自己拆分任务的 agent、内容提取（中途杀掉一个工人）、图片和视频抽帧。
 # 每一项都和已知答案核对。不用真实模型，不需要 key。
-# 之后还会：在手机的 Termux 里跑一遍测试；用 4、6、8 个槽位各跑一次同样的计算，看哪个最快；
-# 连续干 6 分钟，看速度和电池温度怎么变。电池温度到 43°C 会自动停下。整个过程二十多分钟，不用守着。
+# 之后还会：在手机的 Termux 里跑一遍测试；每台同时跑 8 个任务连续干 12 分钟，再换成 4 个任务干 12 分钟，
+# 比较哪种长时间下来干得多，看电池温度怎么变。电池到 43°C 的手机会被要求休息，到 47°C 整个测试停下。
+# 整个过程三十多分钟，不用守着。
 #
 # 开始前请在手机上：连好 Wi-Fi，解锁并保持亮屏。
 # 小米 / 红米：开发者选项里打开“USB 安装”；安装时手机会弹窗，10 秒内点“继续安装”。
@@ -52,7 +53,7 @@ echo; echo "\$ adb devices -l"
 adb devices -l
 
 # 这一行决定跑什么；要改规模或加上手机里的全套测试（--tests），改这里。
-FLAGS="${DH_PHONE_FLAGS:---media --probe --tests --sweep 4,6,8 --soak 6}"
+FLAGS="${DH_PHONE_FLAGS:---media --tests --slots 8 --soak 12 --soak-slots 8,4}"
 echo; echo "\$ $PY bench/phone_workers.py $FLAGS"
 t=$SECONDS
 "$PY" bench/phone_workers.py $FLAGS
