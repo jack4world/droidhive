@@ -468,6 +468,127 @@ def soak(phones, a, slots, meter, log=print):
     return ok
 
 
+PYPI = ("https://pypi.tuna.tsinghua.edu.cn/simple", "https://pypi.org/simple")
+
+
+def last_json(text):
+    """The last line of `text` that is a JSON object, or {"error": ...}."""
+    for line in reversed(text.strip().splitlines()):
+        if line.startswith("{"):
+            try:
+                return json.loads(line)
+            except ValueError:
+                pass
+    return {"error": brief(text) or "no answer"}
+
+
+def on_all(phones, command, timeout):
+    """Run one command inside Termux on every phone at the same time. -> {name: (exit code, output)}"""
+    got = {}
+    threads = [threading.Thread(target=lambda ph=ph: got.__setitem__(ph.name, ph.termux(command.format(name=ph.name), timeout=timeout)))
+               for ph in phones]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return got
+
+
+def versus(seconds, base):
+    """"多花了 12%" / "少花了 5%": how `seconds` stands against `base`."""
+    more = (seconds / base - 1) * 100
+    return f"多花了 {more:.0f}%" if more >= 0 else f"少花了 {-more:.0f}%"
+
+
+def compare(phones, a, meter, log=print):
+    """The same job with no framework at all, on every phone alone, next to DroidHive on all of
+    them together: what does the scheduling and the trip over the cable cost?
+    -> (ok, {(phone name, processes): seconds without a framework})"""
+    log(f"\n== 和“不用任何框架”比：同一个质数任务（{a.size} 以内，{a.chunks} 块），每台手机直接起 N 个 python 进程分着算")
+    want, ok, alone = count_primes(a.size), True, {}
+    for procs in a.baseline:
+        hot = too_hot(meter, a.max_temp)
+        if hot:
+            log(f"  停下：电池温度超过上限 {a.max_temp}°C 四度以上（{hot}）")
+            break
+        got = on_all(phones, f"cd ~/dh-bench && python bench/same_job.py procs --size {a.size} --chunks {a.chunks} --procs {procs}", 1800)
+        for ph in phones:
+            r = last_json(got[ph.name][1])
+            if r.get("primes") == want:
+                alone[(ph.name, procs)] = r["seconds"]
+                log(f"  {ph.name} {ph.who}，不用框架，{procs} 个进程，独自算完全部：{r['seconds']:.1f} 秒，结果正确"
+                    + (f"（Python 自带的 multiprocessing.Pool 在这台手机上不能用：{r['pool']}）" if r.get("pool") != "ok" else ""))
+            else:
+                ok = False
+                log(f"  {ph.name} {ph.who}，不用框架，{procs} 个进程：没有算对或没有算完：{r}")
+        for ph in phones:                              # the same phone, the same number of processes, through DroidHive
+            with PhoneCluster([ph], slots=procs, lease=a.lease_seconds, meter=meter) as c:
+                dt, right = primes_round(c, a.size, a.chunks)
+            ok &= right == want
+            base = alone.get((ph.name, procs))
+            log(f"  {ph.name} {ph.who}，DroidHive（协调器在电脑上），{procs} 个槽位，独自算完全部：{dt:.1f} 秒，结果{'正确' if right == want else '错误'}"
+                + (f" → 比不用框架{versus(dt, base)}" if base else ""))
+        if len(phones) > 1:
+            with PhoneCluster(phones, slots=procs, lease=a.lease_seconds, meter=meter) as c:
+                dt, right = primes_round(c, a.size, a.chunks)
+            ok &= right == want
+            mine = [alone[(ph.name, procs)] for ph in phones if (ph.name, procs) in alone]
+            line = f"  DroidHive，{len(phones)} 台一起，每台 {procs} 个槽位：{dt:.1f} 秒，结果{'正确' if right == want else '错误'}"
+            if len(mine) == len(phones):
+                ideal = 1 / sum(1 / t for t in mine)   # what the phones could do together if handing out work cost nothing
+                line += f"；按各自不用框架的速度，{len(phones)} 台合起来最快是 {ideal:.1f} 秒 → 框架{versus(dt, ideal)}"
+            log(line)
+        meter.read()
+    return ok, alone
+
+
+def try_dask(phones, a, alone, meter, log=print):
+    """Can a general-purpose framework be put on these phones, and how long does the same job take
+    on it? Dask distributed: installed with pip inside Termux (nothing is compiled), then a
+    scheduler and N single-threaded workers on the phone itself."""
+    log("\n== 换一个通用的开源框架：Dask distributed，用 pip 装进手机的 Termux（不装编译器，装不上就如实记下）")
+    ready = []
+    for ph in phones:
+        if ph.termux("python -m pip --version")[0]:
+            ph.termux("yes | apt-get install -y python-pip", timeout=900)
+    for index in PYPI:
+        missing = [ph for ph in phones if ph.termux('python -c "import distributed"')[0]]
+        if not missing:
+            break
+        for binary in ("--only-binary=:all: ", ""):
+            missing = [ph for ph in missing if ph.termux('python -c "import distributed"')[0]]
+            if not missing:
+                break
+            got = on_all(missing, f"python -m pip install --no-input --disable-pip-version-check -i {index} {binary}distributed 2>&1 | tail -n 8", 1200)
+            for ph in missing:
+                if ph.termux('python -c "import distributed"')[0]:
+                    log(f"  {ph.name} {ph.who}：pip install {binary}distributed（{index.split('/')[2]}）没有成功：{brief(got[ph.name][1], 400)}")
+    for ph in phones:
+        rc, out = ph.termux('python -c "import distributed, sys; print(distributed.__version__)"')
+        if rc:
+            log(f"  {ph.name} {ph.who}：Dask 没有装上，这台手机上没法比")
+        else:
+            ready.append(ph)
+            log(f"  {ph.name} {ph.who}：装上了 distributed {out.strip().splitlines()[-1]}")
+    ok = True
+    for procs in a.baseline if ready else []:
+        hot = too_hot(meter, a.max_temp)
+        if hot:
+            log(f"  停下：电池温度超过上限 {a.max_temp}°C 四度以上（{hot}）")
+            break
+        got = on_all(ready, f"cd ~/dh-bench && python bench/same_job.py dask --size {a.size} --chunks {a.chunks} --procs {procs}", 1800)
+        for ph in ready:
+            r = last_json(got[ph.name][1])
+            if r.get("primes") == count_primes(a.size):
+                base = alone.get((ph.name, procs))
+                log(f"  {ph.name} {ph.who}，Dask，调度器和 {procs} 个工人都在这台手机上：{r['seconds']:.1f} 秒，结果正确"
+                    + (f"；不用框架是 {base:.1f} 秒 → Dask {versus(r['seconds'], base)}" if base else ""))
+            else:
+                log(f"  {ph.name} {ph.who}，Dask，{procs} 个工人：没有跑成：{r}")
+        meter.read()
+    return ok
+
+
 def here_seconds(size, chunks):
     """How long one middle chunk of the map-reduce takes on this computer, alone."""
     scope = {}
@@ -576,6 +697,10 @@ def main():
                    help="do the long run once for each of these numbers of tasks at once per phone, e.g. 8,4")
     p.add_argument("--max-temp", type=float, default=43.0,
                    help="battery deg C (as Android reports it) at which a phone is rested; 4 above it the long runs stop")
+    p.add_argument("--baseline", type=lambda v: [int(x) for x in v.split(",") if x], default=[],
+                   help="also do the CPU job with no framework (N plain processes per phone) and compare, e.g. 4,8")
+    p.add_argument("--try-dask", action="store_true", help="also try to install Dask in Termux and do the same job on it")
+    p.add_argument("--no-workloads", action="store_true", help="skip the standard workloads; only the extra runs asked for")
     p.add_argument("--out", default="phone_workers_out")
     a = p.parse_args()
 
@@ -634,13 +759,14 @@ def main():
     os.makedirs(a.out, exist_ok=True)
     meter = Thermometer(ready, limit=a.max_temp)
     meter.start()
-    t0 = time.time()
+    t0, tally = time.time(), {}
     try:
-        with PhoneCluster(ready, slots=a.slots, lease=a.lease_seconds, sim_latency=a.sim_latency, meter=meter) as c:
-            caps = {w["name"]: f"{w['info'].get('slots', '?')} 个槽位，{'/'.join(w['info'].get('caps', []))}" for w in c.client.workers()}
-            print(f"\n集群：协调器在这台电脑上（只听 127.0.0.1:{c.port}），工人在手机的 Termux 里：{json.dumps(caps, ensure_ascii=False)}")
-            ok &= workloads(c, a, a.out)
-            tally = c.tally()
+        if not a.no_workloads:
+            with PhoneCluster(ready, slots=a.slots, lease=a.lease_seconds, sim_latency=a.sim_latency, meter=meter) as c:
+                caps = {w["name"]: f"{w['info'].get('slots', '?')} 个槽位，{'/'.join(w['info'].get('caps', []))}" for w in c.client.workers()}
+                print(f"\n集群：协调器在这台电脑上（只听 127.0.0.1:{c.port}），工人在手机的 Termux 里：{json.dumps(caps, ensure_ascii=False)}")
+                ok &= workloads(c, a, a.out)
+                tally = c.tally()
     except SetupError as e:
         print(f"集群没有跑起来：{e}")
         print("RESULT: FAILED")
@@ -649,8 +775,9 @@ def main():
         meter.read()
 
     here = here_seconds(a.size, a.chunks)
-    print(f"\n== 每台手机做了多少（总用时 {time.time() - t0:.0f} 秒）")
-    for ph in ready:
+    if not a.no_workloads:
+        print(f"\n== 每台手机做了多少（总用时 {time.time() - t0:.0f} 秒）")
+    for ph in ready if not a.no_workloads else []:
         mine = tally.get(ph.name, {})
         n, t = mine.get("python", (0, 0.0))
         per = t / n if n else None
@@ -667,11 +794,17 @@ def main():
             ok &= fine
         for slots in (a.soak_slots or [best]) if a.soak else []:
             ok &= soak(ready, a, slots, meter)
+        alone = {}
+        if a.baseline:
+            fine, alone = compare(ready, a, meter)
+            ok &= fine
+        if a.try_dask:
+            ok &= try_dask(ready, a, alone, meter)
     except SetupError as e:
         print(f"集群没有跑起来：{e}")
         ok = False
     meter.done.set()
-    if a.sweep or a.soak:
+    if a.sweep or a.soak or a.baseline or a.try_dask:
         print("\n== 全程的电池温度和电量（安卓自己报的）")
         for ph in ready:
             first, last = meter.first[ph.name], meter.last[ph.name]

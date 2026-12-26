@@ -100,6 +100,25 @@ class TestPhoneWorkers(unittest.TestCase):
         self.assertIn("第 1 轮", out)                                               # and kept busy for a while
         self.assertIn("power_supply:", out)
 
+    def test_the_same_job_without_a_framework_and_on_dask_is_put_next_to_it(self):
+        props = {"ro.product.brand": "Redmi", "ro.product.model": "K30", "ro.build.version.release": "10"}
+        try:                                           # only where Dask is already there: a test installs nothing
+            import distributed  # noqa: F401
+            dask = ["--try-dask"]
+        except ImportError:
+            dask = []
+        rc, out = self.run_script({"aaa": {"props": props}, "bbb": {"props": props}}, "--no-workloads", "--size", "400000",
+                                  "--chunks", "16", "--baseline", "2", *dask)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("内容提取", out)                                            # the standard workloads were skipped
+        self.assertIn("phone00 Redmi K30，不用框架，2 个进程，独自算完全部", out)
+        self.assertIn("phone01 Redmi K30，DroidHive（协调器在电脑上），2 个槽位，独自算完全部", out)
+        self.assertIn("比不用框架", out)
+        self.assertIn("DroidHive，2 台一起，每台 2 个槽位", out)
+        self.assertIn("合起来最快是", out)
+        if dask:
+            self.assertIn("Dask，调度器和 2 个工人都在这台手机上", out)
+
     def test_a_warm_phone_is_rested_and_the_other_carries_on(self):
         props = {"ro.product.brand": "Redmi", "ro.product.model": "K30", "ro.build.version.release": "10"}
         rc, out = self.run_script({"aaa": {"props": props, "temp": 441}, "bbb": {"props": props, "temp": 300}},
