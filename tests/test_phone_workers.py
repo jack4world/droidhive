@@ -1,0 +1,103 @@
+"""bench/phone_workers.py against two pretend phones.
+
+The pretend adb runs what would run inside Termux on this machine instead, each "phone" with
+its own home folder. What is checked here is the script's own logic: getting phones ready,
+starting a worker on each through `adb reverse`, the workloads and their checks, a worker
+killed half-way, and a phone that cannot be entered. What Android itself does is checked by
+the emulator job in CI and on real phones."""
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+FAKE_ADB = r'''#!{python}
+import json, os, shutil, subprocess, sys
+ROOT = {root!r}
+state = json.load(open(os.path.join(ROOT, "state.json")))
+argv = sys.argv[1:]
+if argv[:1] == ["devices"]:
+    print("List of devices attached")
+    for serial in state["phones"]:
+        print(serial + "\tdevice")
+    sys.exit(0)
+assert argv[0] == "-s", argv
+serial, argv = argv[1], argv[2:]
+me = state["phones"][serial]
+home = os.path.join(ROOT, serial, "home")
+os.makedirs(home, exist_ok=True)
+if argv[0] in ("reverse", "install"):
+    print("Success")
+    sys.exit(0)
+if argv[0] == "push":
+    os.makedirs(os.path.join(ROOT, serial, "tmp"), exist_ok=True)
+    shutil.copy(argv[1], os.path.join(ROOT, serial, "tmp", os.path.basename(argv[2])))
+    sys.exit(0)
+assert argv[0] == "shell", argv
+command = argv[1]
+if command.startswith("getprop "):
+    print(me["props"].get(command.split()[1], ""))
+elif command == "dumpsys battery":
+    print("  AC powered: false\n  USB powered: true\n  level: 81\n  temperature: 312")
+elif command.startswith("pm list packages"):
+    print("package:com.termux")
+elif command.startswith(("chmod ", "am start")):
+    pass
+elif command.startswith("run-as com.termux "):
+    if not me.get("debuggable", True):
+        print("run-as: package not debuggable: com.termux")
+        sys.exit(1)
+    rest = command[len("run-as com.termux "):]
+    if rest == "id" or rest.startswith("test -x "):
+        sys.exit(0)
+    inner = rest[rest.index("-lc '") + 5:-1].replace("/data/local/tmp", os.path.join(ROOT, serial, "tmp"))
+    sys.exit(subprocess.run(["bash", "-c", inner], env=dict(os.environ, HOME=home)).returncode)
+else:
+    sys.stderr.write("fake adb: " + command + "\n")
+    sys.exit(1)
+'''
+
+
+class TestPhoneWorkers(unittest.TestCase):
+    def run_script(self, phones, *flags):
+        with tempfile.TemporaryDirectory(prefix="dh-fake-phones-") as root:
+            with open(os.path.join(root, "state.json"), "w") as f:
+                json.dump({"phones": phones}, f)
+            adb = os.path.join(root, "adb")
+            with open(adb, "w") as f:
+                f.write(FAKE_ADB.format(python=sys.executable, root=root))
+            os.chmod(adb, os.stat(adb).st_mode | stat.S_IXUSR)
+            env = dict(os.environ, PATH=root + os.pathsep + os.path.dirname(sys.executable) + os.pathsep + os.environ["PATH"],
+                       PYTHONWARNINGS="ignore", PYTHONIOENCODING="utf-8")
+            p = subprocess.run([sys.executable, os.path.join(ROOT, "bench", "phone_workers.py"), "--out", os.path.join(root, "out"),
+                                *flags], cwd=root, env=env, capture_output=True, text=True, timeout=600)
+            return p.returncode, p.stdout + p.stderr
+
+    def test_two_phones_do_the_work_and_one_worker_is_killed_half_way(self):
+        props = {"ro.product.brand": "Redmi", "ro.product.model": "K30", "ro.build.version.release": "10",
+                 "ro.product.cpu.abi": "arm64-v8a"}
+        rc, out = self.run_script({"aaa": {"props": props}, "bbb": {"props": dict(props, **{"ro.product.model": "BRC-AN00"})}},
+                                  "--size", "400000", "--chunks", "16", "--subtasks", "4", "--items", "600",
+                                  "--sim-latency", "0.02", "--kill-after", "1.5", "--lease-seconds", "4")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("RESULT: the phones did the work, and every result checks out", out)
+        self.assertIn("杀掉了 phone00 上的工人", out)
+        self.assertIn("杀工人 1 次", out)
+        self.assertNotIn("[失败]", out)
+        self.assertIn("phone01 Redmi BRC-AN00：完成任务", out)
+        self.assertIn("电池温度 31.2°C", out)
+
+    def test_a_phone_that_cannot_be_entered_is_named_and_the_run_fails(self):
+        props = {"ro.product.brand": "HONOR", "ro.product.model": "X", "ro.build.version.release": "14"}
+        rc, out = self.run_script({"aaa": {"props": props, "debuggable": False}}, "--setup-only")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("进不了这台手机上的 Termux", out)
+        self.assertIn("RESULT: NO PHONE READY", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

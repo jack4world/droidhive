@@ -84,6 +84,14 @@ termux "cd ~/dh && python -m droidhive doctor | grep ffmpeg"
 termux "cd ~/dh && DROIDHIVE_REQUIRE_MEDIA=1 python -m unittest tests.test_media"
 termux "cd ~/dh && python -m droidhive extract demo --media --chaos 0.3 --out ~/extract_media_demo"
 
+# ---- The phone as a worker of a cluster whose coordinator is on this machine: what
+# ---- scripts/phone-workers.command does with real phones on a desk. Termux, python and ffmpeg
+# ---- are already there, so the script only copies the code and starts the worker.
+echo "== the phone as a worker: coordinator on this machine, reached through adb reverse"
+python3 bench/phone_workers.py --media --size 2000000 --chunks 24 --subtasks 6 --items 400 --sim-latency 0.05 \
+  --kill-after 4 --images 4 --videos 2 --out /tmp/phone_workers_out || {
+  echo "FAILED: the phone did not work as a cluster worker"; cat phone-workers-phone00.log 2>/dev/null | tail -40; exit 1; }
+
 # ---- Battery and temperature need the Termux:API app, and Termux:API only answers in the
 # ---- app's own context, so this part is typed into the real terminal.
 echo "== in the app's own context: battery through Termux:API, then the cluster again"

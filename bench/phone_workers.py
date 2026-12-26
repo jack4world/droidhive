@@ -1,0 +1,529 @@
+"""Real phones as workers: Termux on every phone plugged into this computer, the coordinator here.
+
+    python bench/phone_workers.py                # set up whatever is missing, then run the workloads
+    python bench/phone_workers.py --setup-only   # only install and check
+    python bench/phone_workers.py --tests        # also run the test-suite inside Termux on every phone
+    python bench/phone_workers.py --media        # also install ffmpeg on the phones and run pictures and video
+
+What it puts on a phone that has no Termux: the Termux app, taken from the app's own GitHub
+releases (the debug build: `adb shell run-as com.termux` can enter only a debug build, and that
+is what lets this script do the rest without anybody typing on the phone); then, inside Termux,
+python (and ffmpeg with --media) from a Termux package mirror the phone can reach. The code of
+this repository is copied over the cable into ~/dh-bench.
+
+The coordinator runs inside this process and listens on 127.0.0.1 only. Each phone reaches it
+through `adb reverse`: the phone's own 127.0.0.1:<port> leads back here over USB, so the Wi-Fi
+is not involved and nothing listens on the network.
+
+The workloads, on the phones only: a CPU map-reduce, an agent that splits its own work, the
+extraction pipeline with one phone's worker killed half-way, and (with --media) pictures and
+video cut down by the phones' own ffmpeg. Every result is checked against a known answer.
+"""
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+import urllib.request
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+from droidhive import ui
+from droidhive.client import Client
+from droidhive.coordinator import serve
+from droidhive.hive import Hive
+from droidhive.simcluster import MAP_CODE, run_jobs
+
+T_HOME = "/data/data/com.termux/files/home"
+T_PREFIX = "/data/data/com.termux/files/usr"
+RELEASES = "https://api.github.com/repos/termux/termux-app/releases/latest"
+MIRRORS = ("https://mirrors.tuna.tsinghua.edu.cn/termux/apt/termux-main",
+           "https://mirrors.ustc.edu.cn/termux/apt/termux-main",
+           "https://packages-cf.termux.dev/apt/termux-main",
+           "https://packages.termux.dev/apt/termux-main")
+TESTS = "tests.test_hive tests.test_agent tests.test_evolve tests.test_android tests.test_extract tests.test_llm tests.test_ui"
+UPDATE = "apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=1 update"
+APT = (UPDATE + " && yes | DEBIAN_FRONTEND=noninteractive apt-get -y -o Dpkg::Options::=--force-confdef "
+       "-o Dpkg::Options::=--force-confold upgrade && yes | apt-get install -y ")
+PRINT, DOWNLOAD = threading.Lock(), threading.Lock()
+STOP = 'pkill -9 -f "[d]roidhive worker .*--name {} "'      # [d]: so that the pattern does not match itself
+
+
+class SetupError(Exception):
+    """This phone could not be made ready; the message says what a person has to do."""
+
+
+class Phone:
+    def __init__(self, serial, name, adb="adb"):
+        self.serial, self.name, self.adb_path = serial, name, adb
+        self.proc, self.log, self.ffmpeg = None, None, False
+        self.brand = self.prop("ro.product.brand")
+        self.model = self.prop("ro.product.model")
+        self.android = self.prop("ro.build.version.release")
+        self.abi = self.prop("ro.product.cpu.abi") or "arm64-v8a"
+        self.who = f"{self.brand} {self.model}".strip() or serial
+
+    def adb(self, *args, timeout=60):
+        """-> (exit code, everything it printed)"""
+        try:
+            p = subprocess.run([self.adb_path, "-s", self.serial, *args], capture_output=True, timeout=timeout,
+                               stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            return 124, f"no answer within {timeout} seconds"
+        return p.returncode, (p.stdout + p.stderr).decode("utf-8", "replace")
+
+    def sh(self, command, timeout=60):
+        return self.adb("shell", command, timeout=timeout)
+
+    def prop(self, name):
+        return self.sh("getprop " + name)[1].strip()
+
+    def wrap(self, command):
+        """`command` as it has to be written to run inside Termux, with Termux's own environment."""
+        if "'" in command:
+            raise ValueError("a command for Termux must not contain single quotes")
+        return (f"run-as com.termux {T_PREFIX}/bin/env -i HOME={T_HOME} PREFIX={T_PREFIX} TMPDIR={T_PREFIX}/tmp "
+                f"PATH={T_PREFIX}/bin LD_PRELOAD={T_PREFIX}/lib/libtermux-exec.so LANG=en_US.UTF-8 "
+                f"{T_PREFIX}/bin/bash -lc '{command}'")
+
+    def termux(self, command, timeout=900):
+        return self.sh(self.wrap(command), timeout=timeout)
+
+    def spawn(self, command, log_path):
+        """Start a long-running command inside Termux; its output goes to log_path on this computer."""
+        if self.log:
+            self.log.close()
+        self.log = open(log_path, "ab")
+        return subprocess.Popen([self.adb_path, "-s", self.serial, "shell", self.wrap(command)],
+                                stdout=self.log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+
+    def battery(self):
+        """What Android itself says: {level %, temp deg C, powered}"""
+        out, got = self.sh("dumpsys battery")[1], {}
+        for line in out.splitlines():
+            key, _, value = line.strip().partition(": ")
+            got[key] = value
+        try:
+            return {"level": int(got["level"]), "temp": int(got["temperature"]) / 10.0,
+                    "powered": "true" in (got.get("AC powered"), got.get("USB powered"), got.get("Wireless powered"))}
+        except (KeyError, ValueError):
+            return {"level": None, "temp": None, "powered": None}
+
+
+def say_for(ph):
+    def say(text):
+        with PRINT:
+            for line in str(text).splitlines() or [""]:
+                print(f"  [{ph.name} {ph.model}] {line}", flush=True)
+    return say
+
+
+def brief(text, limit=300):
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    return " / ".join(lines[-3:])[:limit]
+
+
+# ------------------------------------------------------------------ getting a phone ready
+def fetch_apk(abi, cache, say):
+    """The Termux app for this kind of processor, from Termux's own releases. -> path of the file"""
+    req = urllib.request.Request(RELEASES, headers={"Accept": "application/vnd.github+json", "User-Agent": "droidhive"})
+    if os.environ.get("GITHUB_TOKEN"):
+        req.add_header("Authorization", "Bearer " + os.environ["GITHUB_TOKEN"])
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            release = json.load(r)
+    except OSError as e:
+        raise SetupError(f"这台电脑现在连不上 GitHub，拿不到 Termux 的安装包（{e}）。"
+                         "可以在手机上自己装 Termux（F-Droid 版），再按 README“上真机”一节手动启动工人。")
+    asset = next((a for a in release.get("assets", []) if a["name"].endswith(f"github-debug_{abi}.apk")), None)
+    if asset is None:
+        raise SetupError(f"Termux {release.get('tag_name')} 的发布里没有适合 {abi} 的安装包")
+    os.makedirs(cache, exist_ok=True)
+    dest = os.path.join(cache, asset["name"])
+    if not (os.path.exists(dest) and os.path.getsize(dest) == asset["size"]):
+        say(f"下载 {asset['name']}（{asset['size'] / 1e6:.0f} MB），来源：{asset['browser_download_url']}")
+        try:
+            with urllib.request.urlopen(asset["browser_download_url"], timeout=60) as r, open(dest + ".part", "wb") as f:
+                shutil.copyfileobj(r, f, 1 << 20)
+        except OSError as e:
+            raise SetupError(f"下载 Termux 安装包失败（{e}）")
+        os.replace(dest + ".part", dest)
+    if os.path.getsize(dest) != asset["size"]:
+        raise SetupError("下载下来的 Termux 安装包大小不对，删掉 .phone-cache 后重试")
+    digest = str(asset.get("digest") or "")
+    if digest.startswith("sha256:"):
+        with open(dest, "rb") as f:
+            if hashlib.sha256(f.read()).hexdigest() != digest[7:]:
+                raise SetupError("下载下来的 Termux 安装包校验和不对，删掉 .phone-cache 后重试")
+    return dest
+
+
+def pack_code(folder):
+    """This repository's code as one file to copy to the phones."""
+    path = os.path.join(folder, "dh.tgz")
+    skip = lambda t: None if "__pycache__" in t.name or t.name.endswith((".pyc", ".db")) else t
+    with tarfile.open(path, "w:gz") as tar:
+        for part in ("droidhive", "tests", "bench", "scripts", "examples", "__main__.py", "pyproject.toml"):
+            if os.path.exists(os.path.join(ROOT, part)):
+                tar.add(os.path.join(ROOT, part), arcname=part, filter=skip)
+    return path
+
+
+def setup(ph, code, cache, want_ffmpeg=False, say=print):
+    """Make this phone able to run a worker. Skips whatever is already there. Raises SetupError."""
+    if "package:com.termux" not in ph.sh("pm list packages com.termux")[1].split():
+        with DOWNLOAD:                                 # two phones of one kind share one download
+            apk = fetch_apk(ph.abi, cache, say)
+        say("安装 Termux。手机上如果弹出确认窗口，请点“继续安装”或“允许”（小米的窗口只等 10 秒）")
+        rc, out = ph.adb("install", "-g", apk, timeout=300)
+        if rc or "Success" not in out:
+            rc, out = ph.adb("install", apk, timeout=300)
+        if rc or "Success" not in out:
+            hint = ""
+            if "USER_RESTRICTED" in out:
+                hint = "。小米 / 红米：开发者选项里打开“USB 安装”，安装时在手机弹窗里点“继续安装”"
+            elif "UPDATE_INCOMPATIBLE" in out or "ALREADY_EXISTS" in out:
+                hint = "。手机上已经有另一个来源的 Termux，两者签名不同装不到一起"
+            raise SetupError(f"Termux 没有装上：{brief(out)}{hint}")
+        say("Termux 已安装")
+    rc, out = ph.sh("run-as com.termux id")
+    if rc:
+        raise SetupError(f"电脑进不了这台手机上的 Termux（{brief(out)}）。只有 GitHub 发布的调试版允许这样做；"
+                         "如果手机上装的是 F-Droid 版，要么卸掉它重跑这个脚本，要么按 README“上真机”一节在手机上手动启动工人。")
+    if ph.sh("run-as com.termux test -x files/usr/bin/bash")[0]:
+        say("第一次打开 Termux，等它解开自带的基础环境（请保持手机亮屏）")
+        ph.sh("am start -n com.termux/.app.TermuxActivity")
+        deadline = time.time() + 300
+        while ph.sh("run-as com.termux test -x files/usr/bin/bash")[0]:
+            if time.time() > deadline:
+                raise SetupError("Termux 的基础环境一直没有出现。请在手机上手动打开一次 Termux，等它显示出命令行，再重跑。")
+            time.sleep(5)
+        time.sleep(5)
+    missing = [p for p, wanted in (("python", True), ("ffmpeg", want_ffmpeg)) if wanted and ph.termux(f"command -v {p}")[0]]
+    if missing:
+        mirror = None
+        for m in MIRRORS:                             # the first package mirror this phone's network reaches
+            ph.termux(f"echo deb {m} stable main > {T_PREFIX}/etc/apt/sources.list")
+            if not ph.termux(UPDATE, timeout=300)[0]:
+                mirror = m
+                break
+        if mirror is None:
+            raise SetupError("手机连不上 Termux 的软件源。请确认手机连着能上网的 Wi-Fi，再重跑。")
+        for package in missing:
+            say(f"在 Termux 里安装 {package}（软件源 {mirror.split('/')[2]}；第一次要几分钟）")
+            for attempt in range(3):
+                rc, out = ph.termux(APT + package, timeout=2400)
+                if not rc and not ph.termux(f"command -v {package}")[0]:
+                    break
+                time.sleep(20)
+            else:
+                if package == "python":
+                    raise SetupError(f"python 没有装上：{brief(out)}")
+                say(f"{package} 没有装上，跳过需要它的部分：{brief(out)}")
+    ph.ffmpeg = not ph.termux("command -v ffmpeg && command -v ffprobe")[0]
+    rc, out = ph.adb("push", code, "/data/local/tmp/dh.tgz", timeout=120)
+    if rc:
+        raise SetupError(f"代码没有拷到手机上：{brief(out)}")
+    ph.sh("chmod 644 /data/local/tmp/dh.tgz")
+    rc, out = ph.termux("mkdir -p ~/dh-bench.new && tar xzf /data/local/tmp/dh.tgz -C ~/dh-bench.new && "
+                        "rm -rf ~/dh-bench && mv ~/dh-bench.new ~/dh-bench")
+    if rc:
+        raise SetupError(f"代码没有在 Termux 里解开：{brief(out)}")
+    rc, out = ph.termux("cd ~/dh-bench && python -m droidhive doctor")
+    say(out.strip())
+    if rc:
+        raise SetupError("doctor 没有通过")
+
+
+def run_tests(ph, say):
+    t0 = time.time()
+    rc, out = ph.termux(f"cd ~/dh-bench && python -W ignore -m unittest {TESTS} 2>&1 | tail -n 40", timeout=3000)
+    with open(f"phone-workers-{ph.name}-tests.log", "w", encoding="utf-8") as f:
+        f.write(out)
+    ran = next((l for l in out.splitlines() if l.startswith("Ran ")), "没有跑完")
+    ok = any(l.strip() == "OK" or l.startswith("OK (") for l in out.splitlines())
+    say(f"测试：{ran}，{'全部通过' if ok else '有失败，见 phone-workers-' + ph.name + '-tests.log'}（{time.time() - t0:.0f} 秒）")
+    return ok
+
+
+# ------------------------------------------------------------------ the cluster
+class PhoneCluster:
+    """The coordinator in this process, one worker inside Termux on every phone."""
+
+    def __init__(self, phones, llm=None, slots=None, lease=15, sim_latency=0.0):
+        self.phones, self.llm, self.slots, self.sim_latency = phones, llm, slots, sim_latency
+        self.policy = {"lease_seconds": lease, "worker_dead_seconds": lease * 2}
+        self.n, self.kills = len(phones), 0
+        self.token = "ph-" + os.urandom(12).hex()
+
+    def __enter__(self):
+        self.dir = tempfile.mkdtemp(prefix="droidhive-phones-")
+        self.hive = Hive(os.path.join(self.dir, "hive.db"), policy=self.policy, llm=self.llm)
+        self.server = serve(self.hive, "127.0.0.1", 0, self.token, block=False)
+        self.port = self.server.server_address[1]
+        self.url = f"http://127.0.0.1:{self.port}"
+        self.client = Client(self.url, self.token)
+        try:
+            for ph in self.phones:
+                ph.termux(STOP.format(ph.name), timeout=30)     # left over from a run that was cut short
+                rc, out = ph.adb("reverse", f"tcp:{self.port}", f"tcp:{self.port}")
+                if rc:
+                    raise SetupError(f"{ph.name}: adb reverse 没有成功（{brief(out)}）")
+                self.start(ph)
+            deadline = time.time() + 90
+            while time.time() < deadline and sum(w["alive"] for w in self.hive.workers()) < self.n:
+                time.sleep(0.5)
+            alive = {w["name"] for w in self.hive.workers() if w["alive"]}
+            if len(alive) < self.n:
+                gone = [ph.name for ph in self.phones if ph.name not in alive]
+                raise SetupError(f"这些手机上的工人没有连上协调器：{gone}。看 phone-workers-<名字>.log")
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
+        return self
+
+    def start(self, ph):
+        slots = f" --slots {self.slots}" if self.slots else ""
+        ph.proc = ph.spawn(f"cd ~/dh-bench && DROIDHIVE_TOKEN={self.token} exec python -m droidhive worker "
+                           f"--coordinator {self.url} --name {ph.name} --state-dir ~/.dh-bench-state --allow-code "
+                           f"--sim-latency {self.sim_latency}{slots}",
+                           f"phone-workers-{ph.name}.log")
+
+    def kill(self, ph):
+        """As Android does it: the worker is gone without a word."""
+        self.kills += 1
+        ph.termux(STOP.format(ph.name), timeout=30)
+        try:
+            ph.proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            ph.proc.kill()
+
+    def __exit__(self, *exc):
+        for ph in self.phones:
+            ph.termux(STOP.format(ph.name), timeout=30)
+            ph.adb("reverse", "--remove", f"tcp:{self.port}")
+            if ph.proc is not None:
+                try:
+                    ph.proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    ph.proc.kill()
+            if ph.log:
+                ph.log.close()
+        self.server.shutdown()
+        self.server.server_close()
+        self.hive.close()
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def tally(self):
+        """{worker name: {task kind: (tasks done, seconds of work)}}"""
+        names = {w["id"]: w["name"] for w in self.hive.workers()}
+        with self.hive.lock:
+            rows = self.hive.db.execute("SELECT winner, kind, COUNT(*) n, SUM(runtime) t FROM tasks "
+                                        "WHERE state='done' AND winner IS NOT NULL GROUP BY winner, kind").fetchall()
+        out = {}
+        for r in rows:
+            out.setdefault(names.get(r["winner"], r["winner"]), {})[r["kind"]] = (r["n"], r["t"] or 0.0)
+        return out
+
+
+class Thermometer(threading.Thread):
+    """Reads every phone's battery level and temperature while the work runs."""
+
+    def __init__(self, phones, every=20):
+        super().__init__(daemon=True)
+        self.phones, self.every, self.done = phones, every, threading.Event()
+        self.first = {ph.name: ph.battery() for ph in phones}
+        self.last = dict(self.first)
+        self.hottest = {ph.name: self.first[ph.name]["temp"] for ph in phones}
+
+    def run(self):
+        while not self.done.wait(self.every):
+            self.read()
+
+    def read(self):
+        for ph in self.phones:
+            b = ph.battery()
+            if b["temp"] is not None:
+                self.last[ph.name] = b
+                self.hottest[ph.name] = max(self.hottest[ph.name] or b["temp"], b["temp"])
+
+
+def here_seconds(size, chunks):
+    """How long one middle chunk of the map-reduce takes on this computer, alone."""
+    scope = {}
+    exec(MAP_CODE, scope)
+    step = size // chunks
+    t0 = time.time()
+    scope["main"]({"lo": (chunks // 2) * step, "hi": (chunks // 2 + 1) * step}, {})
+    return time.time() - t0
+
+
+def workloads(c, a, out_dir, log=print):
+    from droidhive.extract import demo as xdemo, visual
+    from droidhive.extract.run import run_extraction
+    from droidhive.extract.schema import MEDIA_SCHEMA
+    from droidhive.extract.synth import generate
+    ok = True
+    log("\n== 重计算：质数 map-reduce，然后一个会自己拆分任务的 agent")
+    ok &= run_jobs(c, a.size, a.chunks, a.subtasks, log)
+
+    log(f"\n== 内容提取：{a.items} 条合成内容，替身模型每次回答等 {a.sim_latency} 秒（真实模型回答也要时间）"
+        + ("；中途杀掉一台手机上的工人再拉起来" if a.kill_after else ""))
+    rows, gold = generate(a.items, 20261225)
+    victim = c.phones[0]
+
+    def strike():
+        c.kill(victim)
+        log(f"  （第 {a.kill_after:.0f} 秒：杀掉了 {victim.name} 上的工人，5 秒后重新启动）")
+        time.sleep(5)
+        c.start(victim)
+    timer = threading.Timer(a.kill_after, strike) if a.kill_after else None
+    t0 = time.time()
+    if timer:
+        timer.start()
+    results, summary = run_extraction(c.client, rows, MEDIA_SCHEMA, os.path.join(out_dir, "extract"), llm="sim", gold=gold,
+                                      seed=20261225, metrics=["likes", "comments", "shares"], time_field="published_at",
+                                      timeout=3600, fresh=True, forget=False)
+    if timer:
+        timer.cancel()
+        timer.join()
+    events = c.hive.stats()["events"]
+    log(f"用时 {time.time() - t0:.1f} 秒（{a.items / max(time.time() - t0, 0.001):.0f} 条/秒）；杀工人 {c.kills} 次，"
+        f"租约丢失重发 {events.get('lease_lost', 0)} 次，最终失败的任务 {events.get('task_failed', 0)} 个")
+    for name, passed, detail in xdemo.check(rows, results, summary):
+        ok &= bool(passed)
+        log(f"  [{'通过' if passed else '失败'}] {name}：{detail}")
+
+    if a.media:
+        from droidhive import media
+        log("\n== 图片和视频：手机用自己的 ffmpeg 缩图、抽帧")
+        without = [ph.name for ph in c.phones if not ph.ffmpeg]
+        if not media.available():
+            log("  跳过：这台电脑没有 ffmpeg，画不出测试用的图片和视频（brew install ffmpeg）")
+        elif without:
+            log(f"  跳过：这些手机上没有装好 ffmpeg：{without}")
+        else:
+            folder = os.path.join(out_dir, "media_files")
+            mrows, expected = visual.make_media(folder, a.images, a.videos)
+            oracle = visual.PixelOracle()
+            c.hive.media_root, c.hive.llm = folder, oracle
+            t0 = time.time()
+            mresults, msummary = run_extraction(c.client, mrows, visual.VISUAL_SCHEMA, os.path.join(out_dir, "media"),
+                                                llm="proxy", chunk=4, image_field="image", video_field="video",
+                                                timeout=1800, fresh=True, forget=False)
+            log(f"{a.images} 张图片、{a.videos} 段视频，用时 {time.time() - t0:.1f} 秒，收到 {len(oracle.sizes)} 张画面")
+            for name, passed, detail in visual.check(mrows, expected, mresults, msummary, oracle, undisturbed=True):
+                ok &= bool(passed)
+                log(f"  [{'通过' if passed else '失败'}] {name}：{detail}")
+    return ok
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--setup-only", action="store_true", help="get the phones ready and stop")
+    p.add_argument("--tests", action="store_true", help="also run the test-suite inside Termux on every phone")
+    p.add_argument("--media", action="store_true", help="also install ffmpeg on the phones and run pictures and video")
+    p.add_argument("--size", type=int, default=40_000_000, help="primes below this number")
+    p.add_argument("--chunks", type=int, default=160)
+    p.add_argument("--subtasks", type=int, default=16)
+    p.add_argument("--items", type=int, default=3000, help="made-up posts for the extraction")
+    p.add_argument("--images", type=int, default=12)
+    p.add_argument("--videos", type=int, default=6)
+    p.add_argument("--kill-after", type=float, default=6.0, help="seconds into the extraction at which one worker is killed (0 = never)")
+    p.add_argument("--slots", type=int, help="tasks at once per phone (default: what the worker picks for the phone)")
+    p.add_argument("--sim-latency", type=float, default=0.2,
+                   help="seconds the stand-in model takes per answer, in place of a real model's thinking time")
+    p.add_argument("--lease-seconds", type=float, default=15, help="a silent worker loses its task after this long")
+    p.add_argument("--out", default="phone_workers_out")
+    a = p.parse_args()
+
+    serials = ui.devices()
+    if not serials:
+        sys.exit("adb 看不到已授权的手机。插上 USB，打开“USB 调试”，并在手机上点“允许”。")
+    phones = [Phone(s, f"phone{i:02d}") for i, s in enumerate(serials)]
+    for ph in phones:
+        b = ph.battery()
+        print(f"{ph.name} = {ph.serial}：{ph.who}，Android {ph.android}，{ph.abi}，电量 {b['level']}%，电池 {b['temp']}°C")
+
+    print("\n== 准备手机：Termux、python、这个仓库的代码" + ("、ffmpeg" if a.media else ""))
+    folder = tempfile.mkdtemp(prefix="droidhive-pack-")
+    code, ready, failed = pack_code(folder), [], {}
+
+    def prepare(ph):
+        try:
+            setup(ph, code, os.path.join(ROOT, ".phone-cache"), a.media, say_for(ph))
+            ready.append(ph)
+        except SetupError as e:
+            failed[ph.name] = str(e)
+        except Exception as e:                       # one phone's trouble must not stop the other
+            failed[ph.name] = f"{type(e).__name__}: {e}"
+    threads = [threading.Thread(target=prepare, args=(ph,)) for ph in phones]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    shutil.rmtree(folder, ignore_errors=True)
+    ready.sort(key=lambda ph: ph.name)
+    for name, why in sorted(failed.items()):
+        print(f"  [{name}] 没有准备好：{why}")
+    print(f"准备好的手机：{[ph.name + ' ' + ph.model for ph in ready] or '没有'}")
+    if not ready:
+        print("RESULT: NO PHONE READY")
+        sys.exit(2)
+    if a.setup_only:
+        print("RESULT:", "phones ready" if not failed else "SOME PHONES NOT READY")
+        sys.exit(0 if not failed else 1)
+
+    ok = not failed
+    if a.tests:
+        print("\n== 在每台手机的 Termux 里跑测试（同时进行，要几分钟到十几分钟）")
+        passed = {}
+        threads = [threading.Thread(target=lambda ph=ph: passed.__setitem__(ph.name, run_tests(ph, say_for(ph)))) for ph in ready]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        ok &= all(passed.values())
+
+    os.makedirs(a.out, exist_ok=True)
+    meter = Thermometer(ready)
+    meter.start()
+    t0 = time.time()
+    try:
+        with PhoneCluster(ready, slots=a.slots, lease=a.lease_seconds, sim_latency=a.sim_latency) as c:
+            caps = {w["name"]: f"{w['info'].get('slots', '?')} 个槽位，{'/'.join(w['info'].get('caps', []))}" for w in c.client.workers()}
+            print(f"\n集群：协调器在这台电脑上（只听 127.0.0.1:{c.port}），工人在手机的 Termux 里：{json.dumps(caps, ensure_ascii=False)}")
+            ok &= workloads(c, a, a.out)
+            tally = c.tally()
+    except SetupError as e:
+        print(f"集群没有跑起来：{e}")
+        print("RESULT: FAILED")
+        sys.exit(1)
+    finally:
+        meter.done.set()
+        meter.read()
+
+    here = here_seconds(a.size, a.chunks)
+    print(f"\n== 每台手机做了多少（总用时 {time.time() - t0:.0f} 秒）")
+    for ph in ready:
+        mine = tally.get(ph.name, {})
+        n, t = mine.get("python", (0, 0.0))
+        per = t / n if n else None
+        first, last = meter.first[ph.name], meter.last[ph.name]
+        print(f"  {ph.name} {ph.who}：完成任务 {sum(v[0] for v in mine.values())} 个"
+              f"（{'，'.join(f'{k} {v[0]}' for k, v in sorted(mine.items())) or '无'}）")
+        if per:
+            print(f"    质数的一块计算：这台手机平均 {per:.2f} 秒（几个槽位同时在算），这台电脑单独算 {here:.2f} 秒，手机慢 {per / here:.1f} 倍")
+        print(f"    电池温度 {first['temp']}°C → {last['temp']}°C，最高 {meter.hottest[ph.name]}°C；电量 {first['level']}% → {last['level']}%")
+    print("\nRESULT:", "the phones did the work, and every result checks out" if ok else "FAILED")
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()

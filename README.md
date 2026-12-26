@@ -201,6 +201,8 @@ sh scripts/termux-worker.sh http://<协调器IP>:8787 --allow-code
 
 3. 在系统设置里把 Termux 的电池优化关掉。Android 12 及以上还有“幽灵进程”限制，会杀后台子进程；可在开发者选项里关闭子进程限制，或用 adb 调高 `max_phantom_processes`（具体做法以 Termux Wiki 和你的机型为准）。
 
+**手机插在电脑上时，可以让电脑把上面这些事做完。** 在 Mac 上双击 `scripts/phone-workers.command`（或 `python bench/phone_workers.py --media`）：没有 Termux 的手机，它从 Termux 官方的 GitHub 发布页下载安装包并用 adb 装上；在 Termux 里装 python 和 ffmpeg；把这个仓库的代码沿 USB 线拷进去；然后协调器跑在电脑上、只听 `127.0.0.1`，每台手机通过 `adb reverse` 沿 USB 线连回来，在手机上跑质数 map-reduce、会拆分任务的 agent、内容提取（中途杀掉一个工人）和图片视频抽帧，逐项核对结果，最后报告每台手机做了多少、比电脑慢几倍、电池温度升了多少。它装的是 Termux 的调试版，因为只有调试版允许电脑通过 adb 进到 Termux 里（`run-as`）；代价是任何被这台手机授权了 USB 调试的电脑都能读写 Termux 里的东西，专门拿来当集群的旧手机可以接受，手机上的 Termux 里还放着别的东西时就按上面的步骤手动装 F-Droid 版。这样启动的工人是挂在 adb 会话上的，拔线就停，适合测试；要长期无人值守，还是用上面的 `termux-worker.sh`。
+
 工人参数：
 
 | 参数 | 作用 |
@@ -634,7 +636,7 @@ final:  v0000 0.439 ± 0.021   ->   v0009 0.867 ± 0.018      # 循环从未接�
 
 已验证（每次推送自动重跑，见仓库的 Actions 页）：
 
-- 195 个测试在 Linux 上通过（Python 3.11 和 3.14），其中图片和视频的测试用真实的 ffmpeg。
+- 197 个测试在 Linux 上通过（Python 3.11 和 3.14），其中图片和视频的测试用真实的 ffmpeg。
 - macOS：2026-12-26 在一台 Mac Studio 上（macOS 26.6，Apple 芯片，Python 3.12）用 `scripts/mac-test.command` 跑过一遍，当时的 182 个测试全部通过，模拟集群、内容提取自检、图片和视频自检全部通过。只有这一台、这一次。
 - 同样的测试和集群演示在 Termux 官方环境镜像里通过。
 - 在 Android 11 和 Android 14 模拟器上，用真实的 Termux 和 Termux:API 应用：173 个测试通过；内容提取流水线的端到端自检通过；用 Termux 自己的 ffmpeg 缩图、抽帧的端到端自检通过；集群演示在持续杀工人的情况下结果正确，包括作为 Termux 自己的进程运行时；机型、安卓版本、电量、电池温度都能读到，电量低且未充电时手机判定自己该休息。
@@ -719,7 +721,7 @@ droidhive/
 scripts/           Termux 启动脚本；无手机时的测试脚本
 .github/workflows/ 持续集成：测试、Termux 镜像、安卓模拟器
 bench/             压测与各语言对比（core_bench.py、workload.py、lang/）
-tests/             195 个测试
+tests/             197 个测试
 examples/          示例
 ```
 

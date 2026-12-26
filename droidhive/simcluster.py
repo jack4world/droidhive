@@ -126,11 +126,51 @@ def count_primes(limit):
     return sum(sieve)
 
 
-def demo(workers=6, chaos=0.5, size=2_000_000, chunks=60, subtasks=16, log=print, android=False):
-    """Two heavy jobs under fire: a CPU map-reduce and a self-splitting agent.
-    Returns True only if both come back exactly right. With android=True the
-    phones overheat, lose Wi-Fi, get frozen and killed (see androidsim.py)."""
+def run_jobs(c, size, chunks, subtasks, log=print):
+    """Two heavy jobs on the cluster `c`: a CPU map-reduce and a self-splitting agent.
+    -> True only if both come back exactly right."""
     ok = True
+    t0 = time.time()
+    step = size // chunks
+    ranges = [{"lo": i * step, "hi": size if i == chunks - 1 else (i + 1) * step}
+              for i in range(chunks)]
+    job = c.client.wait(c.client.map_reduce("primes", ranges, MAP_CODE, REDUCE_CODE), timeout=900)
+    got = (job["outputs"].get("reduce") or {}).get("primes")
+    want = count_primes(size)
+    ok &= got == want
+    log(f"[map-reduce] primes below {size}: got {got}, expected {want}  "
+        f"{'OK' if got == want else 'WRONG'}  ({time.time() - t0:.1f}s, {chunks} chunks)")
+
+    t0 = time.time()
+    rng = random.Random(1)
+    subs, total = [], 0
+    for i in range(subtasks):
+        a, b, d = rng.randint(100, 999), rng.randint(100, 999), rng.randint(10, 99)
+        exprs = [f"{a} * {b}", f"{a * b} + {d}", f"{a * b + d} - {a}", f"{a * b + d - a} * 2"]
+        ans = (a * b + d - a) * 2
+        total += ans
+        subs.append({"prompt": f"Compute (({a} * {b} + {d}) - {a}) * 2.",
+                     "sim": {"answer": str(ans), "exprs": exprs, "steps": 4, "exact": True}})
+    harness = {"agent": {"max_steps": 8, "tools": ["calc", "delegate"]},
+               "system_prompt": "Split big jobs with delegate. Use calc. Output only the final answer."}
+    jid = c.client.agent("Add up the results of the sub-computations.", harness=harness, llm="sim",
+                         extra={"sim": {"answer": str(total), "subtasks": subs, "exact": True}})
+    job = c.client.wait(jid, timeout=900)
+    got = (job["outputs"].get("root") or {}).get("answer")
+    ok &= got == str(total)
+    log(f"[agent fan-out] {subtasks} sub-agents x 5 steps each: got {got}, expected {total}  "
+        f"{'OK' if got == str(total) else 'WRONG'}  ({time.time() - t0:.1f}s)")
+    ev = c.hive.stats()["events"]
+    log(f"faults survived: {c.kills} workers killed, {ev.get('lease_lost', 0)} leases lost and "
+        f"re-issued, {ev.get('speculate', 0)} speculative backups, "
+        f"{ev.get('task_failed', 0)} tasks failed for good")
+    return ok
+
+
+def demo(workers=6, chaos=0.5, size=2_000_000, chunks=60, subtasks=16, log=print, android=False):
+    """The two heavy jobs of run_jobs, under fire. Returns True only if both come back exactly
+    right. With android=True the phones overheat, lose Wi-Fi, get frozen and killed (see
+    androidsim.py)."""
     if android:    # a longer run, so that every phone gets to misbehave at least once
         from .androidsim import AndroidSimCluster
         size, chunks, subtasks = size * 4, chunks * 3, min(32, subtasks * 2)
@@ -140,40 +180,7 @@ def demo(workers=6, chaos=0.5, size=2_000_000, chunks=60, subtasks=16, log=print
     with cluster as c:
         log(f"cluster up: {c.n} simulated phones, " + ("Android fault model" if android else
             f"chaos={chaos} (random SIGKILL + restart)"))
-        t0 = time.time()
-        step = size // chunks
-        ranges = [{"lo": i * step, "hi": size if i == chunks - 1 else (i + 1) * step}
-                  for i in range(chunks)]
-        job = c.client.wait(c.client.map_reduce("primes", ranges, MAP_CODE, REDUCE_CODE), timeout=900)
-        got = (job["outputs"].get("reduce") or {}).get("primes")
-        want = count_primes(size)
-        ok &= got == want
-        log(f"[map-reduce] primes below {size}: got {got}, expected {want}  "
-            f"{'OK' if got == want else 'WRONG'}  ({time.time() - t0:.1f}s, {chunks} chunks)")
-
-        t0 = time.time()
-        rng = random.Random(1)
-        subs, total = [], 0
-        for i in range(subtasks):
-            a, b, d = rng.randint(100, 999), rng.randint(100, 999), rng.randint(10, 99)
-            exprs = [f"{a} * {b}", f"{a * b} + {d}", f"{a * b + d} - {a}", f"{a * b + d - a} * 2"]
-            ans = (a * b + d - a) * 2
-            total += ans
-            subs.append({"prompt": f"Compute (({a} * {b} + {d}) - {a}) * 2.",
-                         "sim": {"answer": str(ans), "exprs": exprs, "steps": 4, "exact": True}})
-        harness = {"agent": {"max_steps": 8, "tools": ["calc", "delegate"]},
-                   "system_prompt": "Split big jobs with delegate. Use calc. Output only the final answer."}
-        jid = c.client.agent("Add up the results of the sub-computations.", harness=harness, llm="sim",
-                             extra={"sim": {"answer": str(total), "subtasks": subs, "exact": True}})
-        job = c.client.wait(jid, timeout=900)
-        got = (job["outputs"].get("root") or {}).get("answer")
-        ok &= got == str(total)
-        log(f"[agent fan-out] {subtasks} sub-agents x 5 steps each: got {got}, expected {total}  "
-            f"{'OK' if got == str(total) else 'WRONG'}  ({time.time() - t0:.1f}s)")
-        ev = c.hive.stats()["events"]
-        log(f"faults survived: {c.kills} workers killed, {ev.get('lease_lost', 0)} leases lost and "
-            f"re-issued, {ev.get('speculate', 0)} speculative backups, "
-            f"{ev.get('task_failed', 0)} tasks failed for good")
+        ok = run_jobs(c, size, chunks, subtasks, log)
         for ph in (c.report() if android else []):
             log("  %-20s %-30s done=%-4d rests=%d max %.1f°C min %d%% blackouts=%d freezes=%d kills=%d" % (
                 ph["phone"], ph["trouble"], ph["done"], ph["rests"], ph["max_temp"], ph["min_battery"],
