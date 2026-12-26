@@ -190,6 +190,9 @@ def setup(ph, code, cache, want_ffmpeg=False, say=print):
                 hint = "。小米 / 红米：开发者选项里打开“USB 安装”，安装时在手机弹窗里点“继续安装”"
             elif "UPDATE_INCOMPATIBLE" in out or "ALREADY_EXISTS" in out:
                 hint = "。手机上已经有另一个来源的 Termux，两者签名不同装不到一起"
+            elif "ABORTED" in out or "rejected" in out or "CANCEL" in out.upper():
+                hint = ("。安装被手机拒绝，或弹窗没有人点：重跑时看着手机，在弹窗里点“允许”或“继续安装”；"
+                        "荣耀 / 华为没有弹窗时，先在设置里关掉“纯净模式”再试")
             raise SetupError(f"Termux 没有装上：{brief(out)}{hint}")
         say("Termux 已安装")
     rc, out = ph.sh("run-as com.termux id")
