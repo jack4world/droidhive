@@ -11,7 +11,8 @@
 # 在手机上跑：质数 map-reduce、会自己拆分任务的 agent、内容提取（中途杀掉一个工人）、图片和视频抽帧。
 # 每一项都和已知答案核对。不用真实模型，不需要 key。
 # 现在默认跑的是对比（见下面 FLAGS 一行）：同一个质数任务，在每台手机上不用任何框架直接起 4 个、8 个进程算，
-# 再用 DroidHive 算，再试着把 Dask 装进 Termux 算，三者并列。电池到 43°C 的手机会被要求休息，到 47°C 整个测试停下。
+# 再用 DroidHive 算，再试着把 Celery（连同它要用的 redis）和 Ray 装进 Termux 算，并列比较。
+# 电池到 43°C 的手机会被要求休息，到 47°C 整个测试停下。
 # 要跑全套工作负载：DH_PHONE_FLAGS="--media --tests" bash scripts/phone-workers.command
 #
 # 开始前请在手机上：连好 Wi-Fi，解锁并保持亮屏。
@@ -53,7 +54,7 @@ echo; echo "\$ adb devices -l"
 adb devices -l
 
 # 这一行决定跑什么；要改规模或加上手机里的全套测试（--tests），改这里。
-FLAGS="${DH_PHONE_FLAGS:---no-workloads --baseline 4,8 --try-dask}"
+FLAGS="${DH_PHONE_FLAGS:---no-workloads --baseline 4,8 --try celery,ray}"
 echo; echo "\$ $PY bench/phone_workers.py $FLAGS"
 t=$SECONDS
 "$PY" bench/phone_workers.py $FLAGS

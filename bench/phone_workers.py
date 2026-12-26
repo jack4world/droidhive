@@ -542,51 +542,64 @@ def compare(phones, a, meter, log=print):
     return ok, alone
 
 
-def try_dask(phones, a, alone, meter, log=print):
-    """Can a general-purpose framework be put on these phones, and how long does the same job take
-    on it? Dask distributed: installed with pip inside Termux (nothing is compiled), then a
-    scheduler and N single-threaded workers on the phone itself."""
-    log("\n== 换一个通用的开源框架：Dask distributed，用 pip 装进手机的 Termux（不装编译器，装不上就如实记下）")
-    ready = []
+# name -> (what it is called, Termux packages (apt), pip packages, the module that must import, how it runs on the phone)
+FRAMEWORKS = {
+    "dask": ("Dask distributed", [], ["distributed"], "distributed", "调度器和 {n} 个单线程工人都在这台手机上"),
+    "celery": ("Celery", ["redis"], ["celery", "redis"], "celery, redis", "Redis 和一个 {n} 进程的工人都在这台手机上"),
+    "ray": ("Ray", [], ["ray"], "ray", "{n} 个 CPU 的本机集群"),
+}
+
+
+def try_framework(name, phones, a, alone, meter, log=print):
+    """Can a general-purpose framework be put on these phones, and how long does the same job
+    take on it? Installed inside Termux with apt and pip only (nothing is compiled: a framework
+    that needs a compiler on the phone counts as not installable here), then bench/same_job.py
+    runs the job on it, everything on the phone itself."""
+    title, apt, pip, module, where = FRAMEWORKS[name]
+    log(f"\n== 换一个通用的开源框架：{title}，装进手机的 Termux（只用 apt 和 pip，不装编译器；装不上就如实记下）")
+    have = lambda ph: not ph.termux(f'python -c "import {module}"')[0]
     for ph in phones:
         if ph.termux("python -m pip --version")[0]:
             ph.termux("yes | apt-get install -y python-pip", timeout=900)
+    if apt:
+        got = on_all(phones, "yes | apt-get install -y " + " ".join(apt) + " 2>&1 | tail -n 4", 900)
+        for ph in phones:
+            if got[ph.name][0]:
+                log(f"  {ph.name} {ph.who}：apt install {' '.join(apt)} 没有成功：{brief(got[ph.name][1], 300)}")
     for index in PYPI:
-        missing = [ph for ph in phones if ph.termux('python -c "import distributed"')[0]]
-        if not missing:
-            break
         for binary in ("--only-binary=:all: ", ""):
-            missing = [ph for ph in missing if ph.termux('python -c "import distributed"')[0]]
+            missing = [ph for ph in phones if not have(ph)]
             if not missing:
                 break
-            got = on_all(missing, f"python -m pip install --no-input --disable-pip-version-check -i {index} {binary}distributed 2>&1 | tail -n 8", 1200)
+            got = on_all(missing, f"python -m pip install --no-input --disable-pip-version-check -i {index} {binary}{' '.join(pip)} 2>&1 | tail -n 8", 1200)
             for ph in missing:
-                if ph.termux('python -c "import distributed"')[0]:
-                    log(f"  {ph.name} {ph.who}：pip install {binary}distributed（{index.split('/')[2]}）没有成功：{brief(got[ph.name][1], 400)}")
+                if not have(ph):
+                    log(f"  {ph.name} {ph.who}：pip install {binary}{' '.join(pip)}（{index.split('/')[2]}）没有成功：{brief(got[ph.name][1], 400)}")
+    ready = []
     for ph in phones:
-        rc, out = ph.termux('python -c "import distributed, sys; print(distributed.__version__)"')
-        if rc:
-            log(f"  {ph.name} {ph.who}：Dask 没有装上，这台手机上没法比")
-        else:
+        if have(ph):
             ready.append(ph)
-            log(f"  {ph.name} {ph.who}：装上了 distributed {out.strip().splitlines()[-1]}")
-    ok = True
+            log(f"  {ph.name} {ph.who}：{title} 装上了")
+        else:
+            log(f"  {ph.name} {ph.who}：{title} 没有装上，这台手机上没法比")
+    want = count_primes(a.size)
     for procs in a.baseline if ready else []:
         hot = too_hot(meter, a.max_temp)
         if hot:
             log(f"  停下：电池温度超过上限 {a.max_temp}°C 四度以上（{hot}）")
             break
-        got = on_all(ready, f"cd ~/dh-bench && python bench/same_job.py dask --size {a.size} --chunks {a.chunks} --procs {procs}", 1800)
+        got = on_all(ready, f"cd ~/dh-bench && python bench/same_job.py {name} --size {a.size} --chunks {a.chunks} --procs {procs} 2>/dev/null", 1800)
         for ph in ready:
             r = last_json(got[ph.name][1])
-            if r.get("primes") == count_primes(a.size):
+            if r.get("primes") == want:
                 base = alone.get((ph.name, procs))
-                log(f"  {ph.name} {ph.who}，Dask，调度器和 {procs} 个工人都在这台手机上：{r['seconds']:.1f} 秒，结果正确"
-                    + (f"；不用框架是 {base:.1f} 秒 → Dask {versus(r['seconds'], base)}" if base else ""))
+                log(f"  {ph.name} {ph.who}，{title} {r.get('version', '')}，{where.format(n=procs)}：{r['seconds']:.1f} 秒，结果正确"
+                    + (f"；不用框架是 {base:.1f} 秒 → {title} {versus(r['seconds'], base)}" if base else "")
+                    + (f"（工人的启动方式：{r['pool']}；先试过的：{r['tried']}）" if r.get("tried") else ""))
             else:
-                log(f"  {ph.name} {ph.who}，Dask，{procs} 个工人：没有跑成：{r}")
+                log(f"  {ph.name} {ph.who}，{title}，{procs} 个进程：没有跑成：{r}")
         meter.read()
-    return ok
+    return True
 
 
 def here_seconds(size, chunks):
@@ -699,10 +712,13 @@ def main():
                    help="battery deg C (as Android reports it) at which a phone is rested; 4 above it the long runs stop")
     p.add_argument("--baseline", type=lambda v: [int(x) for x in v.split(",") if x], default=[],
                    help="also do the CPU job with no framework (N plain processes per phone) and compare, e.g. 4,8")
-    p.add_argument("--try-dask", action="store_true", help="also try to install Dask in Termux and do the same job on it")
+    p.add_argument("--try", dest="frameworks", type=lambda v: [x for x in v.split(",") if x], default=[],
+                   help="also try to install these in Termux and do the same job on them: dask,celery,ray")
+    p.add_argument("--try-dask", action="store_true", help="the same as --try dask")
     p.add_argument("--no-workloads", action="store_true", help="skip the standard workloads; only the extra runs asked for")
     p.add_argument("--out", default="phone_workers_out")
     a = p.parse_args()
+    a.frameworks = [f for f in (["dask"] if a.try_dask else []) + a.frameworks if f in FRAMEWORKS]
 
     serials = ui.devices()
     if not serials:
@@ -798,13 +814,13 @@ def main():
         if a.baseline:
             fine, alone = compare(ready, a, meter)
             ok &= fine
-        if a.try_dask:
-            ok &= try_dask(ready, a, alone, meter)
+        for name in dict.fromkeys(a.frameworks):
+            ok &= try_framework(name, ready, a, alone, meter)
     except SetupError as e:
         print(f"集群没有跑起来：{e}")
         ok = False
     meter.done.set()
-    if a.sweep or a.soak or a.baseline or a.try_dask:
+    if a.sweep or a.soak or a.baseline or a.frameworks:
         print("\n== 全程的电池温度和电量（安卓自己报的）")
         for ph in ready:
             first, last = meter.first[ph.name], meter.last[ph.name]
