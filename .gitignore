@@ -24,3 +24,8 @@ try_out/
 check/
 media_real_check/
 real_check_batch*/
+mac_*/
+mac-*.log
+mac-test-hive.db*
+.mac-test-worker/
+/mac-test.command
