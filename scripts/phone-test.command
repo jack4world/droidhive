@@ -56,6 +56,7 @@ fi
 echo; echo "== adb 看到的设备"; echo "\$ adb devices -l"
 adb devices -l
 echo "插着却没有出现在上面的手机：还没打开“USB 调试”，或通知栏里 USB 用途是“仅充电”（改成“传输文件”），或这根线只能充电。"
+echo "华为 / 荣耀：开发人员选项里除了“USB 调试”，还要打开“‘仅充电’模式下允许 ADB 调试”。"
 SERIALS=$(adb devices | awk 'NR > 1 && $2 == "device" {print $1}')
 WAITING=$(adb devices | awk 'NR > 1 && NF >= 2 && $2 != "device" {print $1 "（" $2 "）"}')
 if [ -n "$WAITING" ]; then
