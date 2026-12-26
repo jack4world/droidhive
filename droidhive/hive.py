@@ -118,6 +118,7 @@ class Hive:
         self.llm = llm
         self.lock = threading.RLock()
         self.cv = threading.Condition(self.lock)
+        self.held = {}                       # worker name -> why it gets no new work (see rest)
         self._depth = 0
         self._median = (0.0, 0.0)
         self._llm_slots = threading.BoundedSemaphore(max(1, int(self.policy["llm_concurrency"])))
@@ -296,6 +297,7 @@ class Hive:
                 "id": r["id"], "name": r["name"], "info": info, "health": _l(r["health"], {}),
                 "alive": now - r["last_seen"] < self.policy["worker_dead_seconds"],
                 "quarantined": r["quarantine_until"] > now, "running": busy.get(r["id"], 0),
+                "held": self.held.get(r["name"]),
                 "done": r["done"], "failed": r["failed"], "lost": r["lost"],
                 "score": round(worker_score(info, r), 3)})
         return out
@@ -326,7 +328,7 @@ class Hive:
         if now - self._reaped > 0.25:
             self._reap(now)
         w = self._touch(worker_id, health, now)
-        if w["quarantine_until"] > now or free <= 0 or (health or {}).get("throttled"):
+        if w["quarantine_until"] > now or free <= 0 or (health or {}).get("throttled") or w["name"] in self.held:
             return []      # benched, full, or resting (too hot / battery low): no new work
         info = _l(w["info"], {})
         kinds = set(info.get("kinds", []))
@@ -595,6 +597,21 @@ class Hive:
             f.seek(max(0, int(offset)))
             data = f.read(length)
         return {"size": os.path.getsize(full), "data": base64.b64encode(data).decode("ascii")}
+
+    def rest(self, name, reason=None):
+        """Give the phone called `name` no new work, for `reason`; reason=None lets it work again.
+        For whoever can see what the phone itself cannot: a phone without Termux:API reads
+        neither its battery level nor its temperature, but the computer it is plugged into
+        can (adb), and so can a person. What it is doing already, it finishes."""
+        with self.lock:
+            if reason:
+                if self.held.get(name) != reason:
+                    self.held[name] = str(reason)[:200]
+                    self._event("rest", worker=name, reason=self.held[name])
+            elif self.held.pop(name, None):
+                self._event("rest_over", worker=name)
+                self.cv.notify_all()
+        return {"ok": True, "held": dict(self.held)}
 
     def forget(self, job_id):
         """Drop a finished job and its tasks. A client that has copied the results

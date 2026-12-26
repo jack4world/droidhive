@@ -255,7 +255,9 @@ def setup(ph, code, cache, want_ffmpeg=False, say=print):
 
 def run_tests(ph, say):
     t0 = time.time()
-    rc, out = ph.termux(f"cd ~/dh-bench && python -W ignore -m unittest {TESTS} 2>&1 | tail -n 40", timeout=3000)
+    media = " tests.test_media" if ph.ffmpeg else ""       # with the phone's own ffmpeg, when it has one
+    must = "DROIDHIVE_REQUIRE_MEDIA=1 " if ph.ffmpeg else ""
+    rc, out = ph.termux(f"cd ~/dh-bench && {must}python -W ignore -m unittest {TESTS}{media} 2>&1 | tail -n 40", timeout=3000)
     with open(f"phone-workers-{ph.name}-tests.log", "w", encoding="utf-8") as f:
         f.write(out)
     ran = next((l for l in out.splitlines() if l.startswith("Ran ")), "没有跑完")
@@ -268,8 +270,9 @@ def run_tests(ph, say):
 class PhoneCluster:
     """The coordinator in this process, one worker inside Termux on every phone."""
 
-    def __init__(self, phones, llm=None, slots=None, lease=15, sim_latency=0.0):
+    def __init__(self, phones, llm=None, slots=None, lease=15, sim_latency=0.0, meter=None):
         self.phones, self.llm, self.slots, self.sim_latency = phones, llm, slots, sim_latency
+        self.meter = meter                             # a Thermometer: it rests a phone that gets too hot
         self.policy = {"lease_seconds": lease, "worker_dead_seconds": lease * 2}
         self.n, self.kills = len(phones), 0
         self.token = "ph-" + os.urandom(12).hex()
@@ -298,6 +301,8 @@ class PhoneCluster:
         except BaseException:
             self.__exit__(None, None, None)
             raise
+        if self.meter:
+            self.meter.cluster = self
         return self
 
     def start(self, ph):
@@ -317,6 +322,8 @@ class PhoneCluster:
             ph.proc.kill()
 
     def __exit__(self, *exc):
+        if self.meter:
+            self.meter.cluster = None
         for ph in self.phones:
             ph.termux(STOP.format(ph.name), timeout=30)
             ph.adb("reverse", "--remove", f"tcp:{self.port}")
@@ -345,11 +352,14 @@ class PhoneCluster:
 
 
 class Thermometer(threading.Thread):
-    """Reads every phone's battery level and temperature while the work runs."""
+    """Reads every phone's battery level and temperature while the work runs, through adb: a
+    phone without Termux:API cannot read them itself. A phone whose battery reaches `limit`
+    is told, through the coordinator, to take no new work until it has cooled by 3 degrees."""
 
-    def __init__(self, phones, every=20):
+    def __init__(self, phones, every=20, limit=None, log=print):
         super().__init__(daemon=True)
-        self.phones, self.every, self.done = phones, every, threading.Event()
+        self.phones, self.every, self.limit, self.log = phones, every, limit, log
+        self.done, self.cluster, self.resting, self.rests = threading.Event(), None, set(), 0
         self.first = {ph.name: ph.battery() for ph in phones}
         self.last = dict(self.first)
         self.hottest = {ph.name: self.first[ph.name]["temp"] for ph in phones}
@@ -361,9 +371,22 @@ class Thermometer(threading.Thread):
     def read(self):
         for ph in self.phones:
             b = ph.battery()
-            if b["temp"] is not None:
-                self.last[ph.name] = b
-                self.hottest[ph.name] = max(self.hottest[ph.name] or b["temp"], b["temp"])
+            if b["temp"] is None:
+                continue
+            self.last[ph.name] = b
+            self.hottest[ph.name] = max(self.hottest[ph.name] or b["temp"], b["temp"])
+            c = self.cluster
+            if c is None or self.limit is None:
+                continue
+            if b["temp"] >= self.limit and ph.name not in self.resting:
+                self.resting.add(ph.name)
+                self.rests += 1
+                c.hive.rest(ph.name, f"battery {b['temp']} C, limit {self.limit} C (read over adb)")
+                self.log(f"  （{ph.name} 电池 {b['temp']}°C，到了上限 {self.limit}°C：让它休息，降到 {self.limit - 3}°C 再接活）")
+            elif b["temp"] <= self.limit - 3 and ph.name in self.resting:
+                self.resting.discard(ph.name)
+                c.hive.rest(ph.name, None)
+                self.log(f"  （{ph.name} 电池降到 {b['temp']}°C：继续接活）")
 
 
 PROBE = ('echo power_supply: $(ls /sys/class/power_supply/ 2>&1); '
@@ -388,8 +411,9 @@ def primes_round(c, size, chunks):
 
 
 def too_hot(meter, limit):
+    """Phones well past the limit at which they are rested: the long runs stop altogether."""
     meter.read()
-    return [f"{name} {b['temp']}°C" for name, b in meter.last.items() if b["temp"] is not None and b["temp"] >= limit]
+    return [f"{name} {b['temp']}°C" for name, b in meter.last.items() if b["temp"] is not None and b["temp"] >= limit + 4]
 
 
 def sweep(phones, a, meter, log=print):
@@ -400,9 +424,9 @@ def sweep(phones, a, meter, log=print):
     for slots in a.sweep:
         hot = too_hot(meter, a.max_temp)
         if hot:
-            log(f"  停下：电池温度到了上限 {a.max_temp}°C（{hot}），后面的档位不再试")
+            log(f"  停下：电池温度超过上限 {a.max_temp}°C 四度以上（{hot}），后面的档位不再试")
             break
-        with PhoneCluster(phones, slots=slots, lease=a.lease_seconds) as c:
+        with PhoneCluster(phones, slots=slots, lease=a.lease_seconds, meter=meter) as c:
             dt, got = primes_round(c, a.size, a.chunks)
             share = {name: kinds.get("python", (0, 0.0)) for name, kinds in c.tally().items()}
         ok &= got == want
@@ -421,7 +445,7 @@ def soak(phones, a, slots, meter, log=print):
     """Keep the phones busy for a while: does the work slow down as they warm up?"""
     log(f"\n== 连续干 {a.soak:g} 分钟：一轮接一轮地跑同一个质数任务（每台 {slots or '默认'} 个槽位），看速度和温度怎么变")
     want, ok, rounds = count_primes(a.size), True, []
-    with PhoneCluster(phones, slots=slots, lease=a.lease_seconds) as c:
+    with PhoneCluster(phones, slots=slots, lease=a.lease_seconds, meter=meter) as c:
         t0 = time.time()
         while time.time() - t0 < a.soak * 60:
             dt, got = primes_round(c, a.size, a.chunks)
@@ -433,7 +457,7 @@ def soak(phones, a, slots, meter, log=print):
                 + f"（已经 {(time.time() - t0) / 60:.1f} 分钟）")
             hot = too_hot(meter, a.max_temp)
             if hot:
-                log(f"  停下：电池温度到了上限 {a.max_temp}°C（{hot}）")
+                log(f"  停下：电池温度超过上限 {a.max_temp}°C 四度以上（{hot}）")
                 break
     if len(rounds) >= 2:
         log(f"  共 {len(rounds)} 轮：第一轮 {rounds[0]:.1f} 秒，最后一轮 {rounds[-1]:.1f} 秒，"
@@ -459,6 +483,20 @@ def workloads(c, a, out_dir, log=print):
     ok = True
     log("\n== 重计算：质数 map-reduce，然后一个会自己拆分任务的 agent")
     ok &= run_jobs(c, a.size, a.chunks, a.subtasks, log)
+
+    if len(c.phones) > 1:
+        log("\n== 让一台手机休息：它不该再接到新任务，另一台把活干完")
+        idle = c.phones[-1]
+        done = lambda: c.tally().get(idle.name, {}).get("python", (0, 0.0))[0]
+        before = done()
+        c.hive.rest(idle.name, "asked to rest by the test")
+        dt, got = primes_round(c, a.size // 8, max(8, a.chunks // 8))
+        took = done() - before
+        c.hive.rest(idle.name, None)
+        right = got == count_primes(a.size // 8)
+        ok &= right and took == 0
+        log(f"  [{'通过' if right and took == 0 else '失败'}] 休息中的 {idle.name} 在这一轮里接了 {took} 个任务；"
+            f"结果{'正确' if right else '错误'}，{dt:.1f} 秒")
 
     log(f"\n== 内容提取：{a.items} 条合成内容，替身模型每次回答等 {a.sim_latency} 秒（真实模型回答也要时间）"
         + ("；中途杀掉一台手机上的工人再拉起来" if a.kill_after else ""))
@@ -532,7 +570,7 @@ def main():
                    help="also time the CPU job with these numbers of tasks at once per phone, e.g. 4,6,8")
     p.add_argument("--soak", type=float, default=0, help="also keep the phones busy for this many minutes")
     p.add_argument("--max-temp", type=float, default=43.0,
-                   help="battery deg C (as Android reports it) at which --sweep and --soak stop")
+                   help="battery deg C (as Android reports it) at which a phone is rested; 4 above it the long runs stop")
     p.add_argument("--out", default="phone_workers_out")
     a = p.parse_args()
 
@@ -589,11 +627,11 @@ def main():
         ok &= all(passed.values())
 
     os.makedirs(a.out, exist_ok=True)
-    meter = Thermometer(ready)
+    meter = Thermometer(ready, limit=a.max_temp)
     meter.start()
     t0 = time.time()
     try:
-        with PhoneCluster(ready, slots=a.slots, lease=a.lease_seconds, sim_latency=a.sim_latency) as c:
+        with PhoneCluster(ready, slots=a.slots, lease=a.lease_seconds, sim_latency=a.sim_latency, meter=meter) as c:
             caps = {w["name"]: f"{w['info'].get('slots', '?')} 个槽位，{'/'.join(w['info'].get('caps', []))}" for w in c.client.workers()}
             print(f"\n集群：协调器在这台电脑上（只听 127.0.0.1:{c.port}），工人在手机的 Termux 里：{json.dumps(caps, ensure_ascii=False)}")
             ok &= workloads(c, a, a.out)

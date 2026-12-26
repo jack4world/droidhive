@@ -103,17 +103,32 @@ def _battery():
         return None, None, None, None
 
 
-def _cpu_temp():
-    best = None
-    for p in glob.glob("/sys/class/thermal/thermal_zone*/temp"):
+def _cpu_temp(root="/sys/class/thermal"):
+    """The hottest processor sensor, in deg C, or None when none can be read.
+    A phone has dozens of "thermal zones" and many are not temperatures at all: on a Redmi K30
+    the zone called `soc` reads 274000 and two limit-setting zones read a constant 75000, next
+    to real processor sensors at 44 to 49 degrees. So when zones name themselves, only those
+    that are processor sensors count; a zone without a name is taken on its value alone."""
+    named, unnamed = [], []
+    for p in glob.glob(os.path.join(root, "thermal_zone*", "temp")):
         try:
             v = int(open(p).read().strip())
             v = v / 1000.0 if v > 1000 else float(v)
-            if 5 < v < 120 and (best is None or v > best):
-                best = v
         except Exception:
-            pass
-    return best
+            continue
+        if not 5 < v < 120:
+            continue
+        try:
+            kind = open(os.path.join(os.path.dirname(p), "type")).read().strip().lower()
+        except Exception:
+            kind = ""
+        if not kind:
+            unnamed.append(v)
+        elif kind.startswith(("cpu", "tsens", "mtktscpu", "soc-thermal", "soc_thermal", "apc", "big", "little")) \
+                or "cpu" in kind and not kind.startswith(("lmh", "bcl")):
+            named.append(v)
+    pool = named or unnamed
+    return max(pool) if pool else None
 
 
 class HealthProbe:

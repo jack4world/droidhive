@@ -87,6 +87,24 @@ class TestDevice(unittest.TestCase):
             h = device.HealthProbe(cache_seconds=0).read()
         self.assertEqual((h["battery"], h["plugged"], h["temp"], h["throttled"]), (9, False, 25.0, "battery"))
 
+    def test_cpu_temperature_ignores_zones_that_are_not_temperatures(self):
+        """The zones a real Redmi K30 showed: `soc` and two limit-setting zones are not sensors."""
+        def zones(spec):
+            root = tempfile.mkdtemp(prefix="dh-thermal-")
+            for i, (kind, value) in enumerate(spec):
+                os.makedirs(os.path.join(root, f"thermal_zone{i}"))
+                if kind is not None:
+                    open(os.path.join(root, f"thermal_zone{i}", "type"), "w").write(kind + "\n")
+                open(os.path.join(root, f"thermal_zone{i}", "temp"), "w").write(str(value) + "\n")
+            return root
+        redmi = zones([("soc", 274000), ("lmh-dcvs-01", 75000), ("lmh-dcvs-00", 75000), ("cpu-1-0-lowf", 48800),
+                       ("cpu-1-0-step", 48500), ("cpu-0-5-step", 44300), ("battery", 31000), ("xo-therm-adc", 35000)])
+        self.assertEqual(device._cpu_temp(redmi), 48.8)
+        self.assertEqual(device._cpu_temp(zones([(None, 41000), (None, 39)])), 41.0)      # nameless zones: by value
+        self.assertEqual(device._cpu_temp(zones([("mtktscpu", 52000), ("mtktsbattery", 33000)])), 52.0)
+        self.assertIsNone(device._cpu_temp(zones([("soc", 274000), ("lmh-dcvs-00", 75000)])))
+        self.assertIsNone(device._cpu_temp(zones([])))
+
     def test_no_termux_tools_means_no_readings_and_no_throttling(self):
         old = os.environ["PATH"]
         os.environ["PATH"] = tempfile.mkdtemp()         # a laptop: nothing to ask
@@ -139,6 +157,20 @@ class TestLinkAndClock(unittest.TestCase):
         (t,) = self.hive.lease("w", {"throttled": None, "temp": 39}, 1)
         r = self.hive.complete("w", t["id"], "ok", result=1, want=1, health={"throttled": "battery"})
         self.assertEqual(r["tasks"], [])                 # no next task piggybacked either
+
+    def test_a_phone_can_be_told_to_rest_by_whoever_sees_what_it_cannot(self):
+        """A phone without Termux:API reads neither battery nor heat; the computer it is plugged into can."""
+        self.hive.register("w", {"kinds": ["echo"], "name": "phone00"})
+        self.hive.submit_job("j", [{"key": "a", "kind": "echo"}, {"key": "b", "kind": "echo"}])
+        self.hive.rest("phone00", "battery 44.0 C, read over adb")
+        self.assertEqual(self.hive.lease("w", {"throttled": None}, 1), [])
+        self.assertEqual(self.hive.workers()[0]["held"], "battery 44.0 C, read over adb")
+        self.hive.rest("phone00", None)
+        (t,) = self.hive.lease("w", {"throttled": None}, 1)
+        self.hive.rest("phone00", "hot again")
+        r = self.hive.complete("w", t["id"], "ok", result=1, want=1, health={"throttled": None})
+        self.assertEqual(r["tasks"], [])                 # what it was doing is accepted; nothing new is handed over
+        self.assertEqual([e["type"] for e in self.hive.events(type_="rest")], ["rest", "rest"])
 
     def test_link_resets_and_hangs_then_recovers(self):
         link = FlakyLink(self.port, latency=(0.0, 0.01))

@@ -17,6 +17,10 @@ class Client:
     def forget(self, job_id):
         return self.http.post("/forget", {"job_id": job_id})
 
+    def rest(self, name, reason=None):
+        """Give the phone called `name` no new work (reason: a few words); None: let it work again."""
+        return self.http.post("/rest", {"name": name, "reason": reason})
+
     def iter_outputs(self, job_id, page=200):
         """Yield {key, state, result, error} for every finished output task, paged."""
         after = 0
