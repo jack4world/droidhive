@@ -167,6 +167,16 @@ def _shell(state, command):
     args = shlex.split(command)
     if args[:2] == ["ime", "list"]:
         return "com.android.inputmethod.latin/.LatinIME\n" + ("com.android.adbkeyboard/.AdbIME\n" if state["adbkeyboard"] else "")
+    if args[:2] == ["ime", "set"]:
+        state["ime"] = args[2]
+        return f"Input method {args[2]} selected\n"
+    if args[:1] == ["ime"]:
+        return ""
+    if args[:4] == ["settings", "get", "secure", "default_input_method"]:
+        return state.get("ime", "com.android.inputmethod.latin/.LatinIME") + "\n"
+    if args[:3] == ["pm", "list", "packages"]:
+        have = list(HOME) + (["com.android.adbkeyboard"] if state["adbkeyboard"] else [])
+        return "".join(f"package:{p}\n" for p in have if not args[3:] or args[3] in p)
     if args[:1] == ["monkey"]:
         package = args[args.index("-p") + 1]
         if state.get("no_monkey"):
@@ -239,11 +249,17 @@ def adb_main(state_path, argv):
     if argv[:1] == ["devices"]:
         print("List of devices attached\nfake-phone\tdevice\n")
         return
+    with open(state_path, encoding="utf-8") as f:
+        state = json.load(f)
+    if argv[:1] == ["install"]:                        # the only app anybody installs here is the keyboard
+        state["adbkeyboard"] = True
+        with open(state_path, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False)
+        print("Performing Streamed Install\nSuccess")
+        return
     if argv[:1] not in (["shell"], ["exec-out"]):
         sys.stderr.write("adb: unknown command\n")
         sys.exit(1)
-    with open(state_path, encoding="utf-8") as f:
-        state = json.load(f)
     failed = None
     try:
         out = "".join(_shell(state, part.strip()) for part in " ".join(argv[1:]).split(";")

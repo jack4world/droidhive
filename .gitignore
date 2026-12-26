@@ -36,3 +36,7 @@ phone-ui-trace-*.json
 phone-workers*.log
 .phone-cache/
 phone_workers_out/
+/shop-cart.command
+shop-cart.log
+shop_cart_out/
+/shop_list.json

@@ -636,7 +636,7 @@ final:  v0000 0.439 ± 0.021   ->   v0009 0.867 ± 0.018      # 循环从未接�
 
 已验证（每次推送自动重跑，见仓库的 Actions 页）：
 
-- 197 个测试在 Linux 上通过（Python 3.11 和 3.14），其中图片和视频的测试用真实的 ffmpeg。
+- 205 个测试在 Linux 上通过（Python 3.11 和 3.14），其中图片和视频的测试用真实的 ffmpeg。
 - macOS：2026-12-26 在一台 Mac Studio 上（macOS 26.6，Apple 芯片，Python 3.12）用 `scripts/mac-test.command` 跑过一遍，当时的 182 个测试全部通过，模拟集群、内容提取自检、图片和视频自检全部通过。只有这一台、这一次。
 - 同样的测试和集群演示在 Termux 官方环境镜像里通过。
 - 在 Android 11 和 Android 14 模拟器上，用真实的 Termux 和 Termux:API 应用：173 个测试通过；内容提取流水线的端到端自检通过；用 Termux 自己的 ffmpeg 缩图、抽帧的端到端自检通过；集群演示在持续杀工人的情况下结果正确，包括作为 Termux 自己的进程运行时；机型、安卓版本、电量、电池温度都能读到，电量低且未充电时手机判定自己该休息。
@@ -721,7 +721,7 @@ droidhive/
 scripts/           Termux 启动脚本；无手机时的测试脚本
 .github/workflows/ 持续集成：测试、Termux 镜像、安卓模拟器
 bench/             压测与各语言对比（core_bench.py、workload.py、lang/）
-tests/             197 个测试
+tests/             205 个测试
 examples/          示例
 ```
 

@@ -36,6 +36,8 @@ _PACKAGE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$")
 # an account is closed or handed over. Matched against the text of the thing being tapped.
 RISKY = ("支付", "付款", "转账", "汇款", "下单", "提交订单", "立即购买", "确认购买", "购买", "充值", "打赏", "提现",
          "借款", "还款", "注销账号", "注销帐号", "删除账号", "解除绑定", "授权并登录", "确认授权",
+         # shopping apps: other names for "this places an order" or "this releases the money"
+         "结算", "抢购", "立即抢", "马上抢", "拍下", "先用后付", "免密", "确认收货", "出价", "开通",
          "pay", "purchase", "buy now", "place order", "checkout", "check out", "transfer", "send money",
          "top up", "subscribe", "delete account", "authorize", "authorise",
          # ...and things that cannot be undone
@@ -298,8 +300,10 @@ class Guard:
     """Decides, for every screen and every action, whether to go on. A task cannot loosen it;
     it can tighten it: read_only=True also refuses typing and anything that flips a switch."""
 
-    def __init__(self, apps, read_only=False):
+    def __init__(self, apps, read_only=False, deny=None):
         self.read_only = bool(read_only)
+        # more words whose buttons this one task must not tap (say "发送" where nobody is to be messaged)
+        self.deny = tuple(str(w).strip() for w in deny or [] if str(w).strip())
         apps = [str(a).strip() for a in apps or [] if str(a).strip()]
         bad = [a for a in apps if not _PACKAGE.match(a)]
         if not apps or bad:
@@ -323,6 +327,9 @@ class Guard:
         word = _matches(element.text + " " + element.desc, RISKY)
         if word:
             raise Refused(f"不点这个按钮：它的文字里有“{word}”，付款、下单、转账、注销、删除、重置这类操作不自动执行")
+        word = _matches(element.text + " " + element.desc, self.deny)
+        if word:
+            raise Refused(f"不点这个按钮：它的文字里有“{word}”，这次任务不允许点带这个词的按钮")
         if self.read_only and element.toggle:
             raise Refused("这是只读任务，不改动开关和选项")
 
@@ -419,16 +426,17 @@ def perform(phone, guard, screen, act):
 
 
 def operate(phone, decide, goal, apps, max_steps=25, gap=1.0, start=None, on_step=None, should_stop=None,
-            read_only=False, trace=False):
+            read_only=False, trace=False, deny=None):
     """Run one goal on one phone.
 
     decide(goal, screen, history) -> action dict (or None when the reply could not be read).
     start: an app to open first, from its front page (not wherever it was left last time).
     trace: also keep, with every step, the screen as the model was shown it.
+    deny: more words whose buttons must not be tapped in this task (it can add limits, never lift one).
     -> {status, result, steps: [{n, app, action, note, seen?, reply?}], inputs}
        status: done | gave_up | needs_person | out_of_steps | cancelled
     """
-    guard = Guard(apps, read_only)
+    guard = Guard(apps, read_only, deny)
     max_steps = max(1, min(int(max_steps), MAX_STEPS))
     gap = max(MIN_GAP, float(gap))
     steps, status, result = [], "out_of_steps", None

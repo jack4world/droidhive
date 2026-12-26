@@ -96,7 +96,7 @@ class Client:
                                    "output": True, "requires": {"no_spec": True}}], meta)
 
     def ui(self, goal, apps, start=None, llm="proxy", max_steps=25, script=None, phone=None, gap=1.0,
-           budget_tokens=None, name="ui", read_only=False, trace=False):
+           budget_tokens=None, name="ui", read_only=False, trace=False, deny=None):
         """Have one phone operate its own screen towards `goal`, inside `apps` only (see ui.py).
         phone: run on the worker with this name. It is never run twice: if the phone goes away
         part-way, the task fails instead of starting again somewhere else."""
@@ -104,6 +104,8 @@ class Client:
                    "read_only": bool(read_only)}
         if trace:
             payload["trace"] = True                    # every step also records the screen the model was shown
+        if deny:
+            payload["deny"] = list(deny)               # more words whose buttons this task must not tap
         if script:
             payload["script"] = script
         requires = {"caps": ["ui"], "no_spec": True, "once": True}

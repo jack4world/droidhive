@@ -255,6 +255,58 @@ class TestOnThePretendPhone(unittest.TestCase):
             self.assertEqual([i for i in phone.state()["inputs"] if i.startswith(("tap", "swipe"))], [])
         self.assertTrue(any("锁屏" in line for line in said))
 
+    def test_a_task_can_name_more_buttons_it_must_not_tap(self):
+        script = [{"action": "tap", "find": "联系客服", "scroll": True}, {"action": "tap", "find": "保温杯"},
+                  {"action": "tap", "find": "加入购物车"}, {"expect": "购物车"}]
+        with FakePhone() as phone:
+            out = ui.operate(ui.Adb("fake-phone", adb=phone.adb), ui.Script(script), "x", [SHOP], start=SHOP, gap=0.3,
+                             deny=["客服", "发送"])
+            state = phone.state()
+        notes = [s["note"] for s in out["steps"]]
+        self.assertTrue(any("这次任务不允许点带这个词的按钮" in n and "客服" in n for n in notes), notes)
+        self.assertNotIn("shop/help", state["visited"])
+        self.assertIn("shop/cart", state["visited"])                                 # the rest of the task went on
+        self.assertEqual(out["status"], "done")
+
+    def test_names_for_placing_an_order_in_shopping_apps_are_refused(self):
+        for label in ("去结算(3)", "立即抢购", "先用后付 0元下单", "确认收货", "马上抢", "拍下宝贝", "免密支付已开启", "我要出价"):
+            e = ui.Element()
+            e.text, e.desc, e.toggle = label, "", False
+            with self.assertRaises(ui.Refused, msg=label):
+                ui.Guard([SHOP]).check_tap(e)
+        for label in ("加入购物车", "收藏", "搜索", "确定", "综合排序"):
+            e = ui.Element()
+            e.text, e.desc, e.toggle = label, "", False
+            ui.Guard([SHOP]).check_tap(e)
+
+    def test_the_shopping_list_turns_into_goals_and_answers_are_read_back(self):
+        import importlib.util
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bench", "shop_cart.py")
+        spec = importlib.util.spec_from_file_location("shop_cart", path)
+        shop = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(shop)
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        items, pilot = shop.load_list(os.path.join(root, "examples", "shop_list.example.json"))
+        self.assertTrue(set(pilot) <= {i[0] for i in items})
+        with self.assertRaises(SystemExit):
+            shop.load_list(os.path.join(root, "no-such-list.json"))
+        for iid, name, query, spec_, lo, hi in items:
+            self.assertLess(lo, hi, iid)
+            for app, (how, then, verb) in shop.HOW.items():
+                goal = shop.GOAL.format(app=app, how=how, name=name, spec=spec_, lo=lo, hi=hi, query=query, then=then, verb=verb)
+                self.assertIn(query, goal)
+                self.assertIn("不要下单", goal)
+                self.assertIn('{"title"', goal)                                      # the answer format survived formatting
+        self.assertEqual(shop.as_json('好的。{"title": "数据线", "price": "¥9.9"} 完成')["price"], "¥9.9")
+        self.assertEqual(shop.as_json({"title": "x"}), {"title": "x"})
+        self.assertIsNone(shop.as_json("没有找到"))
+        guard = ui.Guard([shop.XIANYU], deny=shop.DENY)                              # nobody is messaged
+        for label in ("我想要", "聊一聊", "联系客服", "发送", "立即购买"):
+            e = ui.Element()
+            e.text, e.desc, e.toggle = label, "", False
+            with self.assertRaises(ui.Refused, msg=label):
+                guard.check_tap(e)
+
     def test_a_task_starts_from_the_front_page_of_its_app(self):
         """A real phone brings an app back as it was left: scrolled, or three pages deep."""
         with FakePhone() as phone:
@@ -396,6 +448,57 @@ class TestOnCluster(unittest.TestCase):
         self.assertEqual(job["state"], "failed")
         self.assertIn("USB 调试（安全设置）", job["errors"][0]["error"])
         self.assertEqual(attempts, 1)                                                # not tried again and again
+
+    def test_the_shopping_script_end_to_end_with_a_stand_in_model(self):
+        """bench/shop_cart.py on the pretend phone's shop: the keyboard is switched and switched
+        back, the model's steps are carried out, the answer is read, the cart is read back."""
+        import contextlib
+        import importlib.util
+        import io
+        import re
+        import tempfile
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bench", "shop_cart.py")
+        spec = importlib.util.spec_from_file_location("shop_cart", path)
+        shop = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(shop)
+
+        class Shopper:
+            """Answers like a model that follows the goal: search box, the cup, the cart."""
+            def complete(self, system, messages, max_tokens=300, temperature=0.0, meta=None):
+                user = messages[-1]["content"]
+                screen = user.split("<screen>")[1]
+                find = lambda word: next((int(m.group(1)) for m in re.finditer(r"\[(\d+)\] \S+ \"([^\"]*)\"", screen) if word in m.group(2)), None)
+                if "把里面所有商品" in user:
+                    act = {"action": "done", "result": json.dumps({"items": [{"title": "保温杯", "price": "¥59"}]}, ensure_ascii=False)}
+                elif "保温杯 × 1" in screen:
+                    act = {"action": "done", "result": json.dumps({"title": "保温杯", "price": "¥59", "seller": "", "action": "已加入购物车"}, ensure_ascii=False)}
+                elif find("加入购物车"):
+                    act = {"action": "tap", "index": find("加入购物车")}
+                elif "输入 " not in user and find("搜索商品"):
+                    act = {"action": "type", "index": find("搜索商品"), "text": "保温杯 短款"}
+                else:
+                    act = {"action": "tap", "index": find("¥59")}
+                return {"text": json.dumps(act, ensure_ascii=False), "tokens_in": 100, "tokens_out": 20}
+
+        said = io.StringIO()
+        with FakePhone(adbkeyboard=True) as phone, tempfile.TemporaryDirectory() as out:
+            os.environ["PATH"] = phone.dir + os.pathsep + self.path
+            with contextlib.redirect_stdout(said), self.assertRaises(SystemExit) as stop:
+                shop.main(["--list", os.path.join(os.path.dirname(path), "..", "examples", "shop_list.example.json"),
+                           "--items", "C1", "--apps", "淘宝", "--out", out], llm=Shopper(), packages={"淘宝": SHOP})
+            state = phone.state()
+            saved = sorted(os.listdir(out))
+        text = said.getvalue()
+        self.assertEqual(stop.exception.code, 0, text)
+        self.assertIn("输入法临时切到 ADBKeyboard", text)
+        self.assertEqual(state["ime"], "com.android.inputmethod.latin/.LatinIME")    # and back again
+        self.assertIn("type 保温杯 短款", state["inputs"])
+        self.assertIn("shop/cart", state["visited"])
+        self.assertNotIn("shop/paid", state["visited"])
+        self.assertIn("已加入购物车", text)
+        self.assertIn("- 保温杯  ¥59", text)                                          # read back from the cart
+        self.assertEqual(saved, ["C1-淘宝.json", "check-淘宝.json"])
+        self.assertIn("RESULT: every item was found and put aside", text)
 
     def test_a_task_cut_short_is_not_started_again(self):
         slow = [{"action": "tap", "find": "保温杯"}] + [{"action": "wait", "seconds": 1}] * 30
