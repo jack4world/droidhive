@@ -255,6 +255,38 @@ class TestOnThePretendPhone(unittest.TestCase):
             self.assertEqual([i for i in phone.state()["inputs"] if i.startswith(("tap", "swipe"))], [])
         self.assertTrue(any("锁屏" in line for line in said))
 
+    def test_a_phone_that_lets_adb_look_but_not_touch(self):
+        """Redmi, OPPO and others refuse simulated input until one more developer switch is on."""
+        said = []
+        with FakePhone(no_input=True, asleep=False) as phone:
+            adb = ui.Adb("fake-phone", adb=phone.adb)
+            with self.assertRaises(ui.NoInput) as e:
+                adb.tap(10, 10)
+            self.assertIn("USB 调试（安全设置）", str(e.exception))             # says what to switch on, not a stack trace
+            self.assertNotIn("Parcel.java", str(e.exception))
+            self.assertEqual(adb.log, [])                                           # nothing was sent
+            self.assertFalse(ui.self_check(ui.Adb("fake-phone", adb=phone.adb), SETTINGS, log=said.append))
+            state = phone.state()
+        self.assertEqual(state["visited"], ["launcher", "settings"])                # opened and read, never touched
+        self.assertEqual([i for i in state["inputs"] if not i.startswith("open")], [])
+        text = "\n".join(said)
+        self.assertIn("[失败] 允许 adb 模拟点击和按键", text)
+        self.assertIn("[通过] 读到了界面", text)
+        self.assertIn("能读界面，但不能点击", text)
+
+    def test_an_error_is_reported_by_its_first_line(self):
+        trace = "java.lang.IllegalStateException: no window\n\tat a.b.C.d(C.java:1)\n\tat a.b.E.f(E.java:2)\n"
+        self.assertEqual(ui._brief(trace), "java.lang.IllegalStateException: no window")
+        self.assertEqual(ui._brief("error: device offline\n"), "error: device offline")
+        self.assertEqual(ui._brief("something odd\nmore\n"), "something odd")
+
+    def test_a_phone_without_monkey_still_opens_apps(self):
+        said = []
+        with FakePhone(no_monkey=True) as phone:
+            self.assertTrue(ui.self_check(ui.Adb("fake-phone", adb=phone.adb), SETTINGS, "Battery", log=said.append), "\n".join(said))
+            with self.assertRaises(ui.Refused):
+                ui.Adb("fake-phone", adb=phone.adb).open("com.example.notinstalled")
+
 
 class TestOnCluster(unittest.TestCase):
     def cluster(self, phone, **kw):
@@ -291,6 +323,15 @@ class TestOnCluster(unittest.TestCase):
         self.assertEqual(none["state"], "failed")                                    # no apps named: refused outright
         self.assertIn("apps", none["errors"][0]["error"])
         self.assertEqual(waiting, {"ready": 1})                                      # never handed to the other phone
+
+    def test_a_phone_that_refuses_input_fails_the_task_with_the_reason(self):
+        script = [{"action": "tap", "find": "我的订单"}, {"expect": "订单 A1001"}]
+        with FakePhone(no_input=True) as phone, self.cluster(phone) as c:
+            job = c.client.wait(c.client.ui("读出订单状态", [SHOP], start=SHOP, script=script), timeout=60)
+            attempts = c.hive.db.execute("SELECT SUM(attempts) AS n FROM tasks").fetchone()["n"]
+        self.assertEqual(job["state"], "failed")
+        self.assertIn("USB 调试（安全设置）", job["errors"][0]["error"])
+        self.assertEqual(attempts, 1)                                                # not tried again and again
 
     def test_a_task_cut_short_is_not_started_again(self):
         slow = [{"action": "tap", "find": "保温杯"}] + [{"action": "wait", "seconds": 1}] * 30

@@ -225,13 +225,11 @@ def cmd_ui(a):
             if a.action == "screen":
                 print(phone.screen().describe())
                 return
-            print(f"检查能否操作这台手机（打开 {a.app}，点开一项，再返回；不涉及模型）")
+            print(f"检查能否操作这台手机（打开 {a.app}，点开一项，再返回；不涉及模型）", flush=True)
             ok = ui.self_check(phone, a.app, a.tap)
         except (ui.UiError, ui.Refused) as e:
             hint = ""
-            if "INJECT_EVENTS" in str(e) or "SecurityException" in str(e):
-                hint = "\n这台手机不允许通过 USB 模拟点击。小米、红米：在开发者选项里打开“USB 调试（安全设置）”后重试。"
-            elif "unauthorized" in str(e):
+            if "unauthorized" in str(e):
                 hint = "\n手机上会弹出“允许 USB 调试吗”，点允许后重试。"
             sys.exit(f"操作失败：{e}{hint}")
         print("RESULT:", "this phone can be operated, and the limits hold" if ok else "CHECK FAILED")

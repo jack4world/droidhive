@@ -36,7 +36,7 @@ done
 
 RESULTS=()
 record() {  # record <退出码> <用时秒> <名字>
-  if [ "$1" -eq 0 ]; then RESULTS+=("通过  $3（$2 秒）"); else RESULTS+=("失败  $3（退出码 $1）"); fi
+  if [ "$1" -eq 0 ]; then RESULTS+=("通过  ${3}（${2} 秒）"); else RESULTS+=("失败  ${3}（退出码 ${1}）"); fi
 }
 step() {    # step <名字> <命令...>   命令里不能带 key
   local name="$1" t=$SECONDS; shift
@@ -84,7 +84,7 @@ else
   PORT=18787
   URL="http://127.0.0.1:$PORT"
   export DROIDHIVE_TOKEN="$("$PY" -c 'import secrets; print(secrets.token_hex(16))')"
-  echo "模型：$MODEL；协调器只监听本机 $URL；key 只交给协调器进程，不交给工人"
+  echo "模型：${MODEL}；协调器只监听本机 ${URL}；key 只交给协调器进程，不交给工人"
   ANTHROPIC_API_KEY="$KEY" DROIDHIVE_LLM=anthropic DROIDHIVE_MODEL="$MODEL" \
     "$PY" -m droidhive coordinator --host 127.0.0.1 --port "$PORT" --db mac-test-hive.db > mac-coordinator.log 2>&1 &
   CO=$!

@@ -7,7 +7,8 @@
 # 之后可以选做一步真实模型的测试（要输一次 key，输入不显示）：让模型自己在设置里找出 Android 版本。
 #
 # 开始前请在每台手机上：打开“USB 调试”，在弹窗里点“允许”，解锁并保持亮屏。
-# 小米、红米还要在开发者选项里打开“USB 调试（安全设置）”，否则不允许模拟点击。
+# 有些牌子还要多开一个开关，否则只能看、不能点：
+#   小米 / 红米 / POCO：开发者选项里的“USB 调试（安全设置）”；OPPO / realme / 一加：“禁止权限监控”；vivo：“USB 模拟点击”。
 
 SELF="$0"
 cd "$(dirname "$0")" || exit 1
@@ -35,7 +36,7 @@ done
 [ -n "$PY" ] || { echo "需要 Python 3.11 或更高版本（brew install python）"; exit 1; }
 
 RESULTS=()
-record() { if [ "$1" -eq 0 ]; then RESULTS+=("通过  $3（$2 秒）"); else RESULTS+=("失败  $3（退出码 $1）"); fi; }
+record() { if [ "$1" -eq 0 ]; then RESULTS+=("通过  ${3}（${2} 秒）"); else RESULTS+=("失败  ${3}（退出码 ${1}）"); fi; }
 step() {
   local name="$1" t=$SECONDS; shift
   echo; echo "== $name"; echo "\$ $*"
@@ -54,6 +55,7 @@ fi
 
 echo; echo "== adb 看到的设备"; echo "\$ adb devices -l"
 adb devices -l
+echo "插着却没有出现在上面的手机：还没打开“USB 调试”，或通知栏里 USB 用途是“仅充电”（改成“传输文件”），或这根线只能充电。"
 SERIALS=$(adb devices | awk 'NR > 1 && $2 == "device" {print $1}')
 WAITING=$(adb devices | awk 'NR > 1 && NF >= 2 && $2 != "device" {print $1 "（" $2 "）"}')
 if [ -n "$WAITING" ]; then
@@ -68,21 +70,27 @@ fi
 
 for S in $SERIALS; do
   WHO="$(adb -s "$S" shell getprop ro.product.brand 2>/dev/null | tr -d '\r') $(adb -s "$S" shell getprop ro.product.model 2>/dev/null | tr -d '\r')，Android $(adb -s "$S" shell getprop ro.build.version.release 2>/dev/null | tr -d '\r')"
-  echo; echo "== 手机 $S：$WHO"
+  # macOS 自带的 bash 会把变量名后面紧跟的中文标点当成变量名的一部分，所以这里都写成 ${...}
+  echo; echo "== 手机 ${S}：${WHO}"
   echo "屏幕：$(adb -s "$S" shell wm size 2>/dev/null | tr -d '\r' | tail -1)；电量：$(adb -s "$S" shell dumpsys battery 2>/dev/null | tr -d '\r' | awk '/level:/ {print $2 "%"}')"
-  step "体检 $S（$WHO）：打开设置，点开一项，返回" "$PY" -m droidhive ui check --serial "$S"
+  step "体检 ${S}（${WHO}）：打开设置，点开一项，返回" "$PY" -m droidhive ui check --serial "$S"
 done
 
 step "所有手机同时作为集群里的工人，执行界面任务（固定步骤，不用模型）" "$PY" bench/ui_phones.py
+CLUSTER_RC=$?
 
-echo
-echo "== 真实模型（可选）：让模型自己在设置里找出 Android 版本，只读"
-printf "粘贴 Anthropic 的 API key 后回车（输入不会显示；直接回车跳过这一部分）："
-IFS= read -rs KEY
-echo
-if [ -z "$KEY" ]; then
-  RESULTS+=("跳过  真实模型操作手机：没有输入 key")
+KEY=""
+if [ "$CLUSTER_RC" -eq 2 ]; then
+  RESULTS+=("跳过  真实模型操作手机：还没有一台手机可以操作")
 else
+  echo
+  echo "== 真实模型（可选）：让模型自己在设置里找出 Android 版本，只读"
+  printf "粘贴 Anthropic 的 API key 后回车（输入不会显示；直接回车跳过这一部分）："
+  IFS= read -rs KEY
+  echo
+  [ -n "$KEY" ] || RESULTS+=("跳过  真实模型操作手机：没有输入 key")
+fi
+if [ -n "$KEY" ]; then
   MODEL="${DROIDHIVE_MODEL:-claude-haiku-5-5}"
   echo "模型：$MODEL"; echo "\$ $PY bench/ui_phones.py --model"
   t=$SECONDS

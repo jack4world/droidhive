@@ -72,11 +72,12 @@ def main():
     phones, entries = {}, {}
     for i, serial in enumerate(serials):
         phone = ui.Adb(serial)
+        info, entry = {}, None
         try:
-            info = describe(phone)
+            info = describe(phone)                     # known even when the phone cannot be touched
             entry, why = pick_entry(phone)
         except (ui.UiError, ui.Refused) as e:
-            info, entry, why = {}, None, str(e)
+            why = str(e)
         name = f"phone{i:02d}"
         phones[name] = (serial, info)
         print(f"{name} = {serial}：{info.get('brand', '?')} {info.get('model', '?')}，Android {info.get('android', '?')}，语言 {info.get('locale', '?')}"
@@ -84,7 +85,8 @@ def main():
         if entry:
             entries[name] = entry
     if not entries:
-        sys.exit("没有一台手机可以操作。")
+        print("没有一台手机可以操作。")
+        sys.exit(2)
     ok = True
     policy = {"quarantine_streak": 10 ** 6}
     with SimCluster(len(serials), llm=llm, slots=1, policy=policy,

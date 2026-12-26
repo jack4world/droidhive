@@ -57,8 +57,29 @@ class UiError(Exception):
     """The phone could not be driven (no adb, no device, a command failed)."""
 
 
+class NoInput(UiError):
+    """adb reaches the phone and can read its screen, but the system refuses simulated taps, swipes and keys."""
+
+
 class Refused(Exception):
     """The action is one this framework does not take. The agent is told why and may try something else."""
+
+
+# Several makers switch simulated input off for adb until the owner turns on one more developer option.
+NO_INPUT = ("这台手机不允许通过 adb 模拟点击、滑动和按键（系统拒绝了 INJECT_EVENTS 权限）。"
+            "小米 / 红米 / POCO：设置 → 更多设置 → 开发者选项，打开“USB 调试（安全设置）”"
+            "（通常要先登录小米账号，有的版本还要求插着 SIM 卡）；"
+            "OPPO / realme / 一加：开发者选项里打开“禁止权限监控”；"
+            "vivo / iQOO：开发者选项里打开“USB 模拟点击”。打开后重新插一下线再试。")
+
+
+def _brief(text, limit=240):
+    """The line of an adb error that says what went wrong, not the tail of a Java stack trace."""
+    lines = [l.strip() for l in text.splitlines() if l.strip() and not l.strip().startswith("at ")]
+    for l in lines:
+        if "Exception" in l or "rror" in l:
+            return l[:limit]
+    return (lines[0] if lines else text.strip())[:limit]
 
 
 class Element:
@@ -162,8 +183,11 @@ class Adb:
             raise UiError("adb not found (Termux: pkg install android-tools)")
         except subprocess.TimeoutExpired:
             raise UiError("adb did not answer in time")
+        err = p.stderr.decode("utf-8", "replace")
+        if "INJECT_EVENTS" in err or (p.returncode and b"INJECT_EVENTS" in p.stdout):
+            raise NoInput(NO_INPUT)
         if p.returncode:
-            raise UiError("adb: " + (p.stderr or p.stdout).decode("utf-8", "replace").strip()[-200:])
+            raise UiError("adb: " + _brief(err if err.strip() else p.stdout.decode("utf-8", "replace")))
         return p.stdout if binary else p.stdout.decode("utf-8", "replace")
 
     def shell(self, command, timeout=None):
@@ -183,11 +207,16 @@ class Adb:
         raise UiError("the phone returned no screen dump (is the screen on and unlocked?)")
 
     def wake(self):
-        self.shell("input keyevent 224")              # screen on; unlocking is the owner's business
+        self._send("input keyevent 224")              # screen on; unlocking is the owner's business
+
+    def _send(self, command):
+        out = self.shell(command)
+        if "INJECT_EVENTS" in out:                     # old phones print the refusal and still report success
+            raise NoInput(NO_INPUT)
 
     def _input(self, what, command):
+        self._send(command)
         self.log.append(what)
-        self.shell(command)
 
     def tap(self, x, y):
         self._input(f"tap {x} {y}", f"input tap {int(x)} {int(y)}")
@@ -216,9 +245,21 @@ class Adb:
         if not _PACKAGE.match(package):
             raise Refused(f"{package!r} 不是一个应用包名")
         self.log.append(f"open {package}")
-        out = self.shell(f"monkey -p {package} -c android.intent.category.LAUNCHER 1")
-        if "No activities found" in out or "monkey aborted" in out:
-            raise Refused(f"这台手机上没有安装 {package}，或者它没有可以打开的界面")
+        missing = Refused(f"这台手机上没有安装 {package}，或者它没有可以打开的界面")
+        try:
+            out = self.shell(f"monkey -p {package} -c android.intent.category.LAUNCHER 1")
+        except UiError:
+            out = "monkey aborted"
+        if "No activities found" in out:
+            raise missing
+        if "monkey aborted" in out or "SecurityException" in out:
+            # this phone does not let adb use monkey: ask the system for the app's front door instead
+            found = self.shell(f"cmd package resolve-activity --brief -c android.intent.category.LAUNCHER {package}")
+            door = next((l.strip() for l in reversed(found.splitlines()) if l.strip().startswith(package + "/")), None)
+            if door is None:
+                raise missing
+            if "Error" in self.shell(f"am start -n {door}"):
+                raise missing
 
 
 def devices(adb="adb"):
@@ -471,7 +512,12 @@ def self_check(phone, app="com.android.settings", tap="auto", log=print):
         results.append(bool(passed))
         log(f"  [{'通过' if passed else '失败'}] {name}" + (f"：{detail}" if detail else ""))
 
-    phone.wake()
+    try:
+        phone.wake()
+        touch = True
+    except NoInput as e:                               # still worth knowing whether the screen can be read
+        touch = False
+        check("允许 adb 模拟点击和按键", False, str(e))
     guard = Guard([app])
     phone.open(app)
     time.sleep(2.5)
@@ -480,6 +526,9 @@ def self_check(phone, app="com.android.settings", tap="auto", log=print):
           f"应用 {first.package}，{len(first.elements)} 个元素，例如 {[e.label[:16] for e in first.elements[:4]]}")
     if first.package != app:
         log("  手机没有停在要打开的应用里。常见原因：手机还在锁屏界面（请解锁并保持亮屏），或者弹出了别的窗口。")
+        return False
+    if not touch:
+        log("  结论：这台手机现在能打开应用、能读界面，但不能点击、滑动和返回。按上面的提示打开开关后再检查一次。")
         return False
     wanted = SAFE_SETTINGS if tap == "auto" else (tap,)
     look = lambda screen: next((e for word in wanted for e in [screen.find(word)] if e is not None), None)

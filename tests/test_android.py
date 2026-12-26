@@ -184,5 +184,22 @@ class TestAndroidCluster(unittest.TestCase):
         self.assertGreater(sum(p["blackouts"] + p["freezes"] + p["kills"] for p in phones.values()), 0)
 
 
+class TestScripts(unittest.TestCase):
+    def test_no_variable_runs_into_chinese_punctuation(self):
+        """The bash that ships with macOS takes the first byte of a Chinese character that
+        directly follows $NAME as part of the name: the variable comes out empty and the
+        line is garbled. ${NAME} is safe."""
+        import glob
+        import re
+        root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts")
+        bad = []
+        for path in sorted(glob.glob(os.path.join(root, "*"))):
+            with open(path, encoding="utf-8") as f:
+                for n, line in enumerate(f, 1):
+                    if re.search(r"\$[A-Za-z_][A-Za-z_0-9]*[^\x00-\x7f]", line):
+                        bad.append(f"{os.path.basename(path)}:{n}: {line.strip()}")
+        self.assertEqual(bad, [])
+
+
 if __name__ == "__main__":
     unittest.main()

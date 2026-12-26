@@ -110,6 +110,39 @@ def _go(state, screen):
     state["visited"].append(screen)
 
 
+class _Failed(Exception):
+    """The command printed an error and exited non-zero, as a real phone's shell would."""
+
+
+# What an Android 10 phone prints when its maker has switched simulated input off for adb.
+NO_INPUT_TRACE = """java.lang.SecurityException: Injecting to another application requires INJECT_EVENTS permission
+\tat android.os.Parcel.createException(Parcel.java:2074)
+\tat android.os.Parcel.readException(Parcel.java:2042)
+\tat android.hardware.input.IInputManager$Stub$Proxy.injectInputEvent(IInputManager.java:707)
+\tat android.hardware.input.InputManager.injectInputEvent(InputManager.java:920)
+\tat com.android.commands.input.Input.injectKeyEvent(Input.java:373)
+\tat com.android.commands.input.Input.sendKeyEvent(Input.java:360)
+\tat com.android.commands.input.Input.onRun(Input.java:245)
+\tat com.android.commands.input.Input.main(Input.java:71)
+\tat com.android.internal.os.RuntimeInit.nativeFinishInit(Native Method)
+\tat com.android.internal.os.RuntimeInit.main(RuntimeInit.java:380)
+Caused by: android.os.RemoteException: Remote stack trace:
+\tat com.android.server.input.InputManagerService.injectInputEventInternal(InputManagerService.java:735)
+\tat com.android.server.input.InputManagerService.injectInputEvent(InputManagerService.java:709)
+\tat android.hardware.input.IInputManager$Stub.onTransact(IInputManager.java:422)
+\tat android.os.Binder.execTransactInternal(Binder.java:1021)
+\tat android.os.Binder.execTransact(Binder.java:994)
+"""
+
+
+def _open(state, package):
+    if state.get("locked"):                            # the app starts behind the lock screen
+        return
+    state["inputs"].append(f"open {package}")
+    state["stack"], state["screen"], state["scrolled"], state["focus"] = [], HOME[package], False, None
+    state["visited"].append(HOME[package])
+
+
 def _shell(state, command):
     """What the phone does for one `adb shell` command line. -> text printed"""
     if "uiautomator dump" in command:
@@ -122,14 +155,19 @@ def _shell(state, command):
         return "com.android.inputmethod.latin/.LatinIME\n" + ("com.android.adbkeyboard/.AdbIME\n" if state["adbkeyboard"] else "")
     if args[:1] == ["monkey"]:
         package = args[args.index("-p") + 1]
+        if state.get("no_monkey"):
+            raise _Failed("java.lang.SecurityException: Permission Denial: monkey is not allowed on this phone\n")
         if package not in HOME:
             return "** No activities found to run, monkey aborted.\n"
-        if state.get("locked"):                        # the app starts behind the lock screen
-            return "Events injected: 1\n"
-        state["inputs"].append(f"open {package}")
-        state["stack"], state["screen"], state["scrolled"], state["focus"] = [], HOME[package], False, None
-        state["visited"].append(HOME[package])
+        _open(state, package)
         return "Events injected: 1\n"
+    if args[:3] == ["cmd", "package", "resolve-activity"]:
+        package = args[-1]
+        return (f"priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=false\n{package}/.Main\n"
+                if package in HOME else "No activity found\n")
+    if args[:2] == ["am", "start"]:
+        _open(state, args[args.index("-n") + 1].split("/")[0])
+        return "Starting: Intent { cmp=" + args[args.index("-n") + 1] + " }\n"
     if args[:2] == ["am", "broadcast"]:
         text = base64.b64decode(args[args.index("msg") + 1]).decode("utf-8")
         state["inputs"].append("type " + text)
@@ -138,6 +176,8 @@ def _shell(state, command):
         return "Broadcast completed\n"
     if args[:1] != ["input"]:
         return ""
+    if state.get("no_input"):                          # the maker's extra developer switch is off
+        raise _Failed(NO_INPUT_TRACE)
     if args[1] == "keyevent":
         code = int(args[2])
         state["inputs"].append(f"key {code}")
@@ -188,11 +228,18 @@ def adb_main(state_path, argv):
         sys.exit(1)
     with open(state_path, encoding="utf-8") as f:
         state = json.load(f)
-    out = "".join(_shell(state, part.strip()) for part in " ".join(argv[1:]).split(";")
-                  if part.strip() and not part.strip().startswith(("rm ", "cat ")))
+    failed = None
+    try:
+        out = "".join(_shell(state, part.strip()) for part in " ".join(argv[1:]).split(";")
+                      if part.strip() and not part.strip().startswith(("rm ", "cat ")))
+    except _Failed as e:
+        out, failed = "", str(e)
     with open(state_path, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False)
     sys.stdout.write(out)
+    if failed is not None:
+        sys.stderr.write(failed)
+        sys.exit(1)
 
 
 class FakePhone:
