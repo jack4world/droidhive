@@ -102,7 +102,7 @@ class TestPhoneWorkers(unittest.TestCase):
     def test_a_hot_phone_stops_the_long_runs(self):
         props = {"ro.product.brand": "Redmi", "ro.product.model": "K30", "ro.build.version.release": "10"}
         rc, out = self.run_script({"aaa": {"props": props}}, "--size", "200000", "--chunks", "8", "--subtasks", "2",
-                                  "--items", "100", "--sim-latency", "0", "--kill-after", "0", "--sweep", "1,2",
+                                  "--items", "600", "--sim-latency", "0", "--kill-after", "0", "--sweep", "1,2",
                                   "--soak", "5", "--max-temp", "31")                # the pretend battery is at 31.2
         self.assertEqual(rc, 0, out)
         self.assertIn("后面的档位不再试", out)
